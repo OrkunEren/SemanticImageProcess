@@ -2,6 +2,8 @@
 from pathlib import Path
 from dataclasses import asdict
 from .label_manager import Label
+from numpy.typing import NDArray
+import numpy as np
 import csv
 
 def save_manifest(
@@ -42,6 +44,7 @@ def save_manifest(
                     dataset_root
                 ).as_posix()
             })
+
 
 def save_classes(
         labels: tuple[Label, ...],
@@ -92,3 +95,91 @@ def save_classes(
             ensure_ascii=False,
         )
     print("Metadata.py -> Saved new class definitions")
+
+
+def save_dataset_statistics(
+        labels: tuple[Label, ...],
+        total_counts: NDArray[np.int64],
+        image_counts: NDArray[np.int64],
+        total_images: int,
+        dataset_fingerprint: str,
+        output_path: Path,
+) -> None:
+
+    classes = []
+
+    for label in labels:
+        class_id = label.class_id
+
+        classes.append({
+            "class_id": class_id,
+            "name": label.name,
+            "pixel_count": int(total_counts[class_id]),
+            "image_count": int(image_counts[class_id])
+        })
+
+    data = {
+        "schema_version": 2,
+        "dataset_fingerprint": dataset_fingerprint,
+        "total_images": total_images,
+        "total_pixels": int(total_counts.sum()),
+        "num_classes": len(classes),
+        "classes": classes
+    }
+
+    output_path.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    with output_path.open(
+            mode="w",
+            encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            data,
+            file,
+            indent=4,
+            ensure_ascii=False
+        )
+
+    print("Metadata.py -> Saved dataset statistics")
+
+def load_dataset_statistics(
+        input_path: Path,
+        dataset_fingerprint: str,
+) -> dict | None:
+    if not input_path.exists():
+        return None
+
+    with input_path.open(
+        mode="r",
+        encoding="utf-8",
+    ) as file:
+        data = json.load(file)
+
+    if data.get("schema_version") != 2:
+        return None
+
+    if data.get("dataset_fingerprint") != dataset_fingerprint:
+        return None
+
+    return data
+
+def reconstruct_statistics(
+        data: dict,
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+
+    num_classes = data["num_classes"]
+
+    total_counts = np.zeros(num_classes, dtype=np.int64)
+    image_counts = np.zeros(num_classes, dtype=np.int64)
+
+    for class_data in data["classes"]:
+        class_id = class_data["class_id"]
+
+        total_counts[class_id] = class_data["pixel_count"]
+        image_counts[class_id] = class_data["image_count"]
+
+    return total_counts, image_counts
