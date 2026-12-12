@@ -1,0 +1,153 @@
+{
+    "schema_version": 2,
+    "dataset_fingerprint": "80de701b3ade10fdfba90b8ddf835caee1e40b8465134926689871847018ca40",
+    "total_images": 400,
+    "total_pixels": 9600000000,
+    "num_classes": 24,
+    "classes": [
+        {
+            "class_id": 0,
+            "name": "unlabeled",
+            "pixel_count": 20891755,
+            "image_count": 398
+        },
+        {
+            "class_id": 1,
+            "name": "paved-area",
+            "pixel_count": 3622913197,
+            "image_count": 380
+        },
+        {
+            "class_id": 2,
+            "name": "dirt",
+            "pixel_count": 307253346,
+            "image_count": 332
+        },
+        {
+            "class_id": 3,
+            "name": "grass",
+            "pixel_count": 1918375679,
+            "image_count": 273
+        },
+        {
+            "class_id": 4,
+            "name": "gravel",
+            "pixel_count": 701671000,
+            "image_count": 330
+        },
+        {
+            "class_id": 5,
+            "name": "water",
+            "pixel_count": 212497466,
+            "image_count": 111
+        },
+        {
+            "class_id": 6,
+            "name": "rocks",
+            "pixel_count": 68981845,
+            "image_count": 210
+        },
+        {
+            "class_id": 7,
+            "name": "pool",
+            "pixel_count": 61394148,
+            "image_count": 40
+        },
+        {
+            "class_id": 8,
+            "name": "vegetation",
+            "pixel_count": 681674538,
+            "image_count": 359
+        },
+        {
+            "class_id": 9,
+            "name": "roof",
+            "pixel_count": 706871405,
+            "image_count": 199
+        },
+        {
+            "class_id": 10,
+            "name": "wall",
+            "pixel_count": 258344612,
+            "image_count": 292
+        },
+        {
+            "class_id": 11,
+            "name": "window",
+            "pixel_count": 53700119,
+            "image_count": 151
+        },
+        {
+            "class_id": 12,
+            "name": "door",
+            "pixel_count": 3010773,
+            "image_count": 37
+        },
+        {
+            "class_id": 13,
+            "name": "fence",
+            "pixel_count": 91957901,
+            "image_count": 212
+        },
+        {
+            "class_id": 14,
+            "name": "fence-pole",
+            "pixel_count": 5100883,
+            "image_count": 167
+        },
+        {
+            "class_id": 15,
+            "name": "person",
+            "pixel_count": 101021522,
+            "image_count": 367
+        },
+        {
+            "class_id": 16,
+            "name": "dog",
+            "pixel_count": 1365585,
+            "image_count": 21
+        },
+        {
+            "class_id": 17,
+            "name": "car",
+            "pixel_count": 75513357,
+            "image_count": 64
+        },
+        {
+            "class_id": 18,
+            "name": "bicycle",
+            "pixel_count": 20702183,
+            "image_count": 154
+        },
+        {
+            "class_id": 19,
+            "name": "tree",
+            "pixel_count": 196940774,
+            "image_count": 186
+        },
+        {
+            "class_id": 20,
+            "name": "bald-tree",
+            "pixel_count": 127775057,
+            "image_count": 83
+        },
+        {
+            "class_id": 21,
+            "name": "ar-marker",
+            "pixel_count": 21849983,
+            "image_count": 165
+        },
+        {
+            "class_id": 22,
+            "name": "obstacle",
+            "pixel_count": 340192872,
+            "image_count": 389
+        },
+        {
+            "class_id": 23,
+            "name": "conflicting",
+            "pixel_count": 0,
+            "image_count": 0
+        }
+    ]
+}
