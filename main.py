@@ -7,6 +7,7 @@ from src.label_manager import LabelManager
 from src.mask_encoder import MaskEncoder
 from src.dataset_analyzer import DatasetAnalyzer
 from src.dataset_fingerprint import compute_dataset_fingerprint
+from src.dataset_validator import validate_dataset , validate_dataset_parallel
 
 from src.metadata import (
     save_classes,
@@ -39,6 +40,16 @@ def main() -> None:
 
     # Match images with their masks
     paired_files = file_manager.collect_files()
+
+    start = perf_counter()
+
+    #validate_dataset(paired_files)
+
+    validate_dataset_parallel(paired_files, max_workers=8)
+
+    elapsed = perf_counter() - start
+
+    print(f"Validation time: {elapsed:.6f} seconds")
 
     # Save and verify dataset metadata
     save_classes(
