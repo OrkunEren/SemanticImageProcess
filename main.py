@@ -6,8 +6,17 @@ from src.file_manager import DatasetFileManager
 from src.label_manager import LabelManager
 from src.mask_encoder import MaskEncoder
 from src.dataset_analyzer import DatasetAnalyzer
-from src.dataset_fingerprint import compute_dataset_fingerprint
-from src.dataset_validator import validate_dataset , validate_dataset_parallel
+from src.dataset_fingerprint import (
+    compute_dataset_fingerprint,
+    compute_validation_fingerprint
+)
+
+
+from src.dataset_validator import (
+    validate_dataset_parallel,
+    is_validation_cached,
+    save_validation_cache
+)
 
 from src.metadata import (
     save_classes,
@@ -36,6 +45,8 @@ def main() -> None:
         mask_dir=training_root / "gt/semantic/label_images"
     )
 
+    validation_path = metadata_dir / "dataset_validation.json"
+
     label_manager = LabelManager(csv_path)
 
     # Match images with their masks
@@ -43,9 +54,28 @@ def main() -> None:
 
     start = perf_counter()
 
-    #validate_dataset(paired_files)
+    validation_fingerprint = compute_validation_fingerprint(
+        paired_files
+    )
 
-    validate_dataset_parallel(paired_files, max_workers=8)
+    if is_validation_cached(
+            input_path=validation_path,
+            fingerprint=validation_fingerprint
+    ):
+        print("Validation Cache Hit -> Skipping validation")
+
+    else:
+        print("Validation Cache Miss -> Validating dataset")
+
+        validate_dataset_parallel(
+            paired_files,
+            max_workers=8
+        )
+
+        save_validation_cache(
+            output_path=validation_path,
+            fingerprint=validation_fingerprint
+        )
 
     elapsed = perf_counter() - start
 
