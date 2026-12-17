@@ -1,6 +1,6 @@
 ﻿from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from .image_processor import load_pair
+from src.data.image_processor import load_pair
 import json
 
 VALIDATION_VERSION = 2

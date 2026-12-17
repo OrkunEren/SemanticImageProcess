@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 from dataclasses import asdict
-from .label_manager import Label
+from src.data.label_manager import Label
 
 def compute_dataset_fingerprint(
         paired_files: dict[Path, Path],

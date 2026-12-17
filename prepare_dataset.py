@@ -1,25 +1,25 @@
 ﻿from pathlib import Path
 from time import perf_counter
 
-from src.file_manager import DatasetFileManager
-from src.label_manager import LabelManager
-from src.mask_encoder import MaskEncoder
-from src.dataset_analyzer import DatasetAnalyzer
+from src.data.file_manager import DatasetFileManager
+from src.data.label_manager import LabelManager
+from src.data.mask_encoder import MaskEncoder
+from src.preprocessing.dataset_analyzer import DatasetAnalyzer
 
-from src.dataset_fingerprint import (
+from src.preprocessing.dataset_fingerprint import (
     compute_dataset_fingerprint,
     compute_validation_fingerprint
 )
 
-from src.dataset_splitter import split_dataset
+from src.preprocessing.dataset_splitter import split_dataset
 
-from src.dataset_validator import (
+from src.preprocessing.dataset_validator import (
     validate_dataset_parallel,
     is_validation_cached,
     save_validation_cache
 )
 
-from src.metadata import (
+from src.data.metadata import (
     save_classes,
     save_manifest,
     save_dataset_statistics,
