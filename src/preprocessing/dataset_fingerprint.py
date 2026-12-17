@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 from dataclasses import asdict
-from .label_manager import Label
+from src.data.label_manager import Label
 
 def compute_dataset_fingerprint(
         paired_files: dict[Path, Path],
@@ -37,6 +37,40 @@ def compute_dataset_fingerprint(
         }
 
         serialized_data =  json.dumps(stat_dict, sort_keys=True, indent=4)
+        hasher.update(serialized_data.encode("utf-8"))
+
+    return hasher.hexdigest()
+
+def _get_file_metadata(path: Path) -> dict:
+    stat = path.stat()
+
+    return {
+        "file_path": path.as_posix(),
+        "file_size": stat.st_size,
+        "last_change_time": stat.st_mtime_ns
+    }
+
+def compute_validation_fingerprint(
+        paired_files: dict[Path, Path]
+) -> str:
+
+    if not paired_files:
+        raise ValueError("No paired files found")
+
+    hasher = hashlib.sha256()
+
+    for image_path, mask_path in sorted(paired_files.items()):
+
+        pair_data = {
+            "image": _get_file_metadata(image_path),
+            "mask": _get_file_metadata(mask_path)
+        }
+
+        serialized_data = json.dumps(
+            pair_data,
+            sort_keys=True
+        )
+
         hasher.update(serialized_data.encode("utf-8"))
 
     return hasher.hexdigest()

@@ -1,14 +1,25 @@
-﻿
-from pathlib import Path
+﻿from pathlib import Path
 from time import perf_counter
 
-from src.file_manager import DatasetFileManager
-from src.label_manager import LabelManager
-from src.mask_encoder import MaskEncoder
-from src.dataset_analyzer import DatasetAnalyzer
-from src.dataset_fingerprint import compute_dataset_fingerprint
+from src.data.file_manager import DatasetFileManager
+from src.data.label_manager import LabelManager
+from src.data.mask_encoder import MaskEncoder
+from src.preprocessing.dataset_analyzer import DatasetAnalyzer
 
-from src.metadata import (
+from src.preprocessing.dataset_fingerprint import (
+    compute_dataset_fingerprint,
+    compute_validation_fingerprint
+)
+
+from src.preprocessing.dataset_splitter import split_dataset
+
+from src.preprocessing.dataset_validator import (
+    validate_dataset_parallel,
+    is_validation_cached,
+    save_validation_cache
+)
+
+from src.data.metadata import (
     save_classes,
     save_manifest,
     save_dataset_statistics,
@@ -27,7 +38,12 @@ def main() -> None:
     metadata_dir = project_root / "metadata"
 
     statistics_path = metadata_dir / "dataset_statistics.json"
+    validation_path = metadata_dir / "dataset_validation.json"
+    manifest_path = metadata_dir / "manifest.csv"
+
     csv_path = training_root / "gt/semantic/class_dict.csv"
+
+    split_seed = 1
 
     # Initialize file and label managers
     file_manager = DatasetFileManager(
@@ -40,7 +56,95 @@ def main() -> None:
     # Match images with their masks
     paired_files = file_manager.collect_files()
 
-    # Save and verify dataset metadata
+    # ==========================================
+    # DATASET VALIDATION
+    # ==========================================
+
+    start = perf_counter()
+
+    validation_fingerprint = compute_validation_fingerprint(
+        paired_files
+    )
+
+    if is_validation_cached(
+        input_path=validation_path,
+        fingerprint=validation_fingerprint
+    ):
+        print("Validation Cache Hit -> Skipping validation")
+
+    else:
+        print("Validation Cache Miss -> Validating dataset")
+
+        validate_dataset_parallel(
+            paired_files,
+            max_workers=8
+        )
+
+        save_validation_cache(
+            output_path=validation_path,
+            fingerprint=validation_fingerprint
+        )
+
+    elapsed = perf_counter() - start
+
+    print(f"Validation time: {elapsed:.6f} seconds")
+
+    # ==========================================
+    # DATASET SPLITTING
+    # ==========================================
+
+    train_pairs, val_pairs, test_pairs = split_dataset(
+        paired_files,
+        seed=split_seed
+    )
+
+    train_keys = set(train_pairs)
+    val_keys = set(val_pairs)
+    test_keys = set(test_pairs)
+
+    # Check for overlapping samples
+    if (
+        train_keys & val_keys
+        or val_keys & test_keys
+        or train_keys & test_keys
+    ):
+        raise ValueError("Dataset splits contain overlapping samples")
+
+    # Check original image-mask associations
+    if (train_pairs | val_pairs | test_pairs) != paired_files:
+        raise ValueError("Dataset split does not match original pairs")
+
+    if not train_pairs or not val_pairs or not test_pairs:
+        raise ValueError("Dataset contains an empty split")
+
+    # Build split lookup dictionary
+    split_by_image: dict[Path, str] = {
+        image: "train"
+        for image in train_pairs
+    }
+
+    split_by_image.update({
+        image: "validation"
+        for image in val_pairs
+    })
+
+    split_by_image.update({
+        image: "test"
+        for image in test_pairs
+    })
+
+    print("\n========== DATASET SPLIT ==========\n")
+
+    print(f"Split seed: {split_seed}")
+    print(f"Train: {len(train_pairs)}")
+    print(f"Validation: {len(val_pairs)}")
+    print(f"Test: {len(test_pairs)}")
+    print("Split validation successful")
+
+    # ==========================================
+    # METADATA
+    # ==========================================
+
     save_classes(
         labels=label_manager.labels,
         output_path=metadata_dir / "classes.json"
@@ -49,13 +153,16 @@ def main() -> None:
     save_manifest(
         paired_files=paired_files,
         dataset_root=dataset_root,
-        output_path=metadata_dir / "manifest.csv"
+        output_path=manifest_path,
+        split_by_image=split_by_image
     )
 
-    # Start measuring statistics processing time
+    # ==========================================
+    # DATASET STATISTICS
+    # ==========================================
+
     start = perf_counter()
 
-    # Generate a fingerprint for the current dataset
     fingerprint = compute_dataset_fingerprint(
         paired_files,
         label_manager.labels
@@ -63,7 +170,6 @@ def main() -> None:
 
     print("Dataset fingerprint:", fingerprint)
 
-    # Try to load previously saved statistics
     cached_data = load_dataset_statistics(
         input_path=statistics_path,
         dataset_fingerprint=fingerprint
@@ -71,7 +177,6 @@ def main() -> None:
 
     if cached_data is not None:
 
-        # Cache hit: reuse existing statistics
         print("Cache Hit -> Loading saved statistics")
 
         total_counts, image_counts = reconstruct_statistics(
@@ -80,26 +185,21 @@ def main() -> None:
 
     else:
 
-        # Cache miss: analyze the dataset again
         print("Cache Miss -> Analyzing dataset")
 
-        # Initialize the mask encoder
         mask_encoder = MaskEncoder(
             label_manager.color_to_id
         )
 
-        # Initialize the dataset analyzer
         analyzer = DatasetAnalyzer(
             mask_encoder=mask_encoder,
             num_classes=label_manager.num_classes
         )
 
-        # Calculate pixel and image counts
         total_counts, image_counts = analyzer.analyze(
             paired_files
         )
 
-        # Save the new statistics with the fingerprint
         save_dataset_statistics(
             labels=label_manager.labels,
             total_counts=total_counts,
@@ -111,14 +211,16 @@ def main() -> None:
 
     elapsed = perf_counter() - start
 
-    # Calculate dataset statistics
+    # ==========================================
+    # DATASET SUMMARY
+    # ==========================================
+
     total_pixels = int(total_counts.sum())
     total_images = len(paired_files)
 
     pixel_percentages = total_counts / total_pixels * 100
     image_percentages = image_counts / total_images * 100
 
-    # Print dataset summary
     print("\n========== DATASET SUMMARY ==========\n")
 
     print(f"Total classes: {label_manager.num_classes}")
@@ -126,7 +228,6 @@ def main() -> None:
     print(f"Total pixels: {total_pixels:,}")
     print(f"Statistics processing time: {elapsed:.6f} seconds")
 
-    # Print class distribution table
     print("\n========== CLASS DISTRIBUTION ==========\n")
 
     print(
@@ -140,7 +241,6 @@ def main() -> None:
 
     print("-" * 81)
 
-    # Print statistics for each class
     for label in label_manager.labels:
 
         class_id = label.class_id

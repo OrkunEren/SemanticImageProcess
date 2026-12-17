@@ -8,9 +8,11 @@ import csv
 
 def save_manifest(
         paired_files: dict[Path, Path],
-        dataset_root : Path,
-        output_path : Path,
+        dataset_root: Path,
+        output_path: Path,
+        split_by_image: dict[Path, str],
 ) -> None:
+
     output_path.parent.mkdir(
         parents=True,
         exist_ok=True
@@ -21,28 +23,38 @@ def save_manifest(
         encoding="utf-8",
         newline=""
     ) as file:
+
         writer = csv.DictWriter(
             file,
             fieldnames=[
                 "sample_id",
                 "source_id",
                 "image_path",
-                "mask_path"
+                "mask_path",
+                "split"
             ]
         )
 
         writer.writeheader()
 
-        for sample_id, (image, mask) in enumerate(paired_files.items()):
+        for sample_id, (image, mask) in enumerate(
+            paired_files.items()
+        ):
+
             writer.writerow({
                 "sample_id": sample_id,
+
                 "source_id": image.stem,
+
                 "image_path": image.relative_to(
                     dataset_root
                 ).as_posix(),
+
                 "mask_path": mask.relative_to(
                     dataset_root
-                ).as_posix()
+                ).as_posix(),
+
+                "split": split_by_image[image]
             })
 
 

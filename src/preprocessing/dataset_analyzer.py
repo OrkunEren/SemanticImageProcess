@@ -2,8 +2,8 @@
 import numpy as np
 from pathlib import Path
 from numpy.typing import NDArray
-from .mask_encoder import MaskEncoder
-from .image_processor import read_mask
+from src.data.mask_encoder import MaskEncoder
+from src.data.image_processor import read_mask
 
 
 class DatasetAnalyzer:
