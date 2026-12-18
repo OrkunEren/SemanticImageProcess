@@ -1,5 +1,4 @@
-﻿
-import numpy as np
+﻿import numpy as np
 from numpy.typing import NDArray
 from .label_manager import RGB
 

@@ -1,6 +1,8 @@
 ﻿import json
 from pathlib import Path
 from dataclasses import asdict
+from tkinter.filedialog import Open
+
 from .label_manager import Label
 from numpy.typing import NDArray
 import numpy as np
@@ -195,3 +197,28 @@ def reconstruct_statistics(
         image_counts[class_id] = class_data["image_count"]
 
     return total_counts, image_counts
+
+def load_manifest(
+        manifest_path: Path,
+        dataset_root: Path,
+) -> dict[str, list[tuple[Path, Path]]]:
+
+    samples: dict[str, list[tuple[Path, Path]]] = {
+        "train": [],
+        "validation": [],
+        "test": []
+    }
+
+    with open(manifest_path, "r", encoding="utf-8", newline="") as file:
+        reader = csv.DictReader(file)
+        for row in reader:
+
+            split = row["split"]
+
+            image_path = dataset_root / row["image_path"]
+            mask_path = dataset_root / row["mask_path"]
+
+            samples[split].append((image_path, mask_path))
+
+    return samples
+
