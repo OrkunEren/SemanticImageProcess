@@ -1,6 +1,6 @@
 # Aerial Semantic Segmentation Pipeline
 
-An end-to-end PyTorch pipeline for semantic segmentation of aerial imagery, developed as the computer-vision training component of a broader TÜBİTAK 2209-A UAV safe-landing research project.
+An end-to-end PyTorch pipeline for semantic segmentation of aerial imagery, developed as the computer-vision training component of a broader UAV safe-landing research project being prepared for the TÜBİTAK 2209-A program. This work does not imply TÜBİTAK approval or funding.
 
 The current milestone is a working, modular data preparation, training, validation and inference pipeline with a CNN trained from scratch. The baseline is intended to validate the engineering workflow, not to certify landing safety.
 
