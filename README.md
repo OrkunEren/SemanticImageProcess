@@ -18,6 +18,19 @@ The current milestone is a working, modular data preparation, training, validati
 | Evaluation | TorchMetrics confusion matrix, per-class IoU, mean IoU and pixel accuracy |
 | Experiment tracking | Best/last checkpoints, CSV history, learning curves and local prediction panels |
 
+## Engineering design decisions
+
+The pipeline separates data correctness, model experimentation and runtime performance rather than combining everything into one training script.
+
+| Decision | Rationale and trade-off |
+|---|---|
+| Modular architecture | Data loading, training and evaluation are independent of the model. New architectures can reuse these components as long as their tensor input/output contract is preserved. |
+| Image–mask pairing and validation | Matching file identifiers and checking dimensions and mask formats detects data errors before expensive training. A manifest records image–mask associations and split assignments. |
+| Seeded 70/20/10 split | A fixed split supports comparable experiments, with validation reserved for model selection and test data reserved for final evaluation. The split seed does not control all training randomness. |
+| RGB bit packing and dense lookup table | Packing RGB colors into 24-bit integers enables vectorized class-ID lookup rather than scanning all pixels separately for each class. The int8 table costs 16 MiB; unknown colors are rejected rather than silently mapped to a valid label. |
+| Resolution and interpolation | Resizing reduces computation and activation memory. Area interpolation is used for RGB images, while nearest-neighbor interpolation preserves discrete mask labels. The trade-off is loss of fine detail, especially for small objects. |
+| Synchronized augmentation | Both image and mask receive the same random flips, preserving pixel alignment. Augmentation is applied only during training, after deterministic caching. |
+
 ## Dataset
 
 [Semantic Drone Dataset — Graz University of Technology](https://ivc.tugraz.at/tu_ivc_researchproj/semantic-drone-dataset)
@@ -41,6 +54,12 @@ SimpleCNN has 5,880 trainable parameters: two 3 × 3 convolution/ReLU stages (16
 
 Input: `(B, 3, H, W)` → output: `(B, 24, H, W)`. Models following this contract can reuse the training infrastructure.
 
+### Why start with a small CNN?
+
+A shallow CNN is inexpensive to train and makes it easier to diagnose tensor shapes, label encoding, gradients and evaluation before introducing a larger architecture. Its 5 × 5 receptive field limits access to wider spatial context, which motivates future encoder–decoder models such as U-Net.
+
+The model returns raw logits because PyTorch cross-entropy applies log-softmax internally. During evaluation, argmax across the class dimension converts logits into class IDs.
+
 ### Recorded experiment
 
 30 epochs, trained from scratch. Results from the saved [training history](docs/assets/history.csv). These are validation results, not test results.
@@ -58,6 +77,10 @@ Input: `(B, 3, H, W)` → output: `(B, 24, H, W)`. Models following this contrac
 
 Mean IoU excludes classes absent from both predictions and targets. The low mIoU is a significant limitation; small and rare objects remain difficult to segment. This baseline is not sufficient for safe-landing decisions.
 
+### Why mIoU and checkpoint selection?
+
+Pixel accuracy can be dominated by frequent background classes, masking poor performance on rare obstacles. IoU measures predicted-versus-actual overlap per class, and mIoU gives included classes equal weight. The confusion matrix accumulates predictions across the entire validation partition rather than averaging batch scores. Validation mIoU selects `best.pt`, while `last.pt` preserves the latest training state even when validation performance decreases. Neither metric alone establishes landing safety.
+
 ## Performance engineering
 
 Development measurements on an NVIDIA GeForce RTX 5070 Ti (16 GB), 280 training samples per epoch, 768 × 512 resolution, batch size 2 and the SimpleCNN architecture.
@@ -71,6 +94,17 @@ Development measurements on an NVIDIA GeForce RTX 5070 Ti (16 GB), 280 training 
 | Optional FP16 AMP | 1.125 | 27.72× |
 
 The first measurement averages all epochs; subsequent values are steady-state estimates excluding startup. These are exploratory training-only benchmarks, not a controlled multi-run benchmark or flight inference timings. Initial cache construction took about 120.86 s, while subsequent lookup took about 0.10 s. AMP had longer startup in the short five-epoch experiment (27.33 s total versus 12.79 s for FP32). FP32 remains the default; AMP should be re-evaluated for larger models.
+
+### Why these optimizations?
+
+Repeated image preparation was the primary bottleneck observed in early experiments, leaving the GPU waiting for data.
+
+- **Persistent workers:** reuse DataLoader processes across epochs to reduce startup overhead, at the cost of keeping worker resources allocated.
+- **Disk cache:** decode, resize and encode samples once, then load NumPy arrays on subsequent epochs. This trades disk space and initial preparation time for reduced CPU work. The SHA-256 cache key includes source paths, sizes, modification times, label mapping, split assignments, resolution and cache version; it is not a full source-content hash.
+- **Pinned memory and non-blocking transfers:** page-locked host buffers enable efficient host-to-device copies, and non-blocking transfers can reduce host-side waiting. Actual transfer/compute overlap depends on scheduling and hardware.
+- **Automatic mixed precision:** FP16 autocasting can reduce activation memory and accelerate supported GPU operations; gradient scaling helps avoid underflow. Short baseline runs did not offset startup costs, so AMP remains optional.
+
+Random flips remain outside the cache so augmentation decisions can vary across epochs.
 
 ## Getting started
 
@@ -138,7 +172,7 @@ train.py
 requirements.txt
 ```
 
-Generated local artifacts (ignored by Git):
+Generated local artifacts (ignored by Git to avoid committing regenerable caches, weights and dataset-derived images; selected aggregate results are published separately in `docs/assets/`):
 
 ```text
 dataset_cache/
