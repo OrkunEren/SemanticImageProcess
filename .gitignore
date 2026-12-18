@@ -9,6 +9,9 @@ venv/
 # IDE
 .idea/
 
+dataset_cache/
+outputs/
+
 # Dataset
 DroneImageDataset/
 
