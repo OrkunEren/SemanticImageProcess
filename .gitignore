@@ -1,0 +1,23 @@
+# Python cache
+__pycache__/
+*.pyc
+
+# Virtual environment
+.venv/
+venv/
+
+# IDE
+.idea/
+
+dataset_cache/
+outputs/
+
+# Dataset
+DroneImageDataset/
+
+# Generated metadata
+metadata/
+
+# Model weights
+*.pt
+*.pth
