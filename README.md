@@ -111,7 +111,7 @@ Random flips remain outside the cache so augmentation decisions can vary across 
 Python 3.10+ and a compatible PyTorch build are required. CUDA is recommended. Select the appropriate installation command from [PyTorch](https://pytorch.org/get-started/locally/).
 
 ```bash
-git clone -b dev https://github.com/OrkunEren/SemanticImageProcess.git
+git clone https://github.com/OrkunEren/SemanticImageProcess.git
 cd SemanticImageProcess
 python -m venv .venv
 ```
