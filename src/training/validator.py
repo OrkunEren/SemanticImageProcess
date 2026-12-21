@@ -1,4 +1,6 @@
-﻿import torch
+from time import perf_counter
+from src.training.class_weights import batch_mass
+import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
@@ -45,7 +47,8 @@ def validate_epoch(
         loss_function: nn.Module,
         device: torch.device,
         num_classes: int,
-        use_amp: bool = False
+        use_amp: bool = False,
+        progress=None
 ) -> tuple[float, dict]:
 
     model.eval()
@@ -55,10 +58,15 @@ def validate_epoch(
         device=device
     )
 
+    last_update = 0.0
+    processed = 0
     total_loss = 0.0
-    total_samples = 0
+    total_mass = 0.0
+    weights = getattr(loss_function, "weight", None)
+    if weights is not None:
+        weights = weights.detach().cpu().double()
 
-    for images, masks in data_loader:
+    for batch_index, (images, masks) in enumerate(data_loader, 1):
 
         loss = validation_step(
             model=model,
@@ -70,12 +78,18 @@ def validate_epoch(
             use_amp=use_amp
         )
 
-        batch_size = images.size(0)
+        mass = batch_mass(masks, weights)
 
-        total_loss += loss * batch_size
-        total_samples += batch_size
+        total_loss += loss * mass
+        total_mass += mass
+        if progress is not None:
+            processed += images.size(0)
+            now = perf_counter()
+            if now - last_update >= 0.2 or batch_index == len(data_loader):
+                progress(batch_index, processed, total_loss / total_mass)
+                last_update = now
 
-    average_loss = total_loss / total_samples
+    average_loss = total_loss / total_mass
 
     results = metrics.compute()
 

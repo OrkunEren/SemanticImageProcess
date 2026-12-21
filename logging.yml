@@ -1,0 +1,30 @@
+version: 1
+disable_existing_loggers: false
+
+formatters:
+  console:
+    format: '%(asctime)s | %(levelname)s | %(message)s'
+    datefmt: '%H:%M:%S'
+  detailed:
+    format: '%(asctime)s | %(levelname)-8s | %(name)s:%(lineno)d | %(message)s'
+
+handlers:
+  console:
+    class: logging.StreamHandler
+    level: INFO  # DEBUG also shows batches, class weights and cache progress
+    formatter: console
+    stream: ext://sys.stdout
+  file:
+    class: logging.handlers.RotatingFileHandler
+    level: DEBUG
+    formatter: detailed
+    # Filename is supplied per run by src/logging_config.py.
+    encoding: utf-8
+    maxBytes: 5242880
+    backupCount: 3
+
+loggers:
+  segmentation:
+    level: DEBUG
+    handlers: [console, file]
+    propagate: false

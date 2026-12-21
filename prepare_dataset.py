@@ -1,5 +1,8 @@
-﻿from pathlib import Path
+import logging
+from src.logging_config import logged_job
+from pathlib import Path
 from time import perf_counter
+from src.config import load_config
 
 from src.data.file_manager import DatasetFileManager
 from src.data.label_manager import LabelManager
@@ -27,9 +30,17 @@ from src.data.metadata import (
     reconstruct_statistics
 )
 
+logger = logging.getLogger("segmentation.prepare_dataset")
+
 
 def main() -> None:
 
+    root = Path(__file__).resolve().parent
+    with logged_job(root / "outputs" / "logs" / "prepare_dataset.log"):
+        prepare()
+
+
+def prepare():
     # Define project and dataset paths
     project_root = Path(__file__).resolve().parent
 
@@ -43,7 +54,8 @@ def main() -> None:
 
     csv_path = training_root / "gt/semantic/class_dict.csv"
 
-    split_seed = 1
+    config = load_config()["preparation"]
+    split_seed = config["split_seed"]
 
     # Initialize file and label managers
     file_manager = DatasetFileManager(
@@ -70,14 +82,14 @@ def main() -> None:
         input_path=validation_path,
         fingerprint=validation_fingerprint
     ):
-        print("Validation Cache Hit -> Skipping validation")
+        logger.info("Validation Cache Hit -> Skipping validation")
 
     else:
-        print("Validation Cache Miss -> Validating dataset")
+        logger.info("Validation Cache Miss -> Validating dataset")
 
         validate_dataset_parallel(
             paired_files,
-            max_workers=8
+            max_workers=config["validation_workers"]
         )
 
         save_validation_cache(
@@ -87,7 +99,7 @@ def main() -> None:
 
     elapsed = perf_counter() - start
 
-    print(f"Validation time: {elapsed:.6f} seconds")
+    logger.info(f"Validation time: {elapsed:.6f} seconds")
 
     # ==========================================
     # DATASET SPLITTING
@@ -95,7 +107,9 @@ def main() -> None:
 
     train_pairs, val_pairs, test_pairs = split_dataset(
         paired_files,
-        seed=split_seed
+        seed=split_seed,
+        train_ratio=config["train_ratio"],
+        validation_ratio=config["validation_ratio"]
     )
 
     train_keys = set(train_pairs)
@@ -133,13 +147,13 @@ def main() -> None:
         for image in test_pairs
     })
 
-    print("\n========== DATASET SPLIT ==========\n")
+    logger.info("DATASET SPLIT")
 
-    print(f"Split seed: {split_seed}")
-    print(f"Train: {len(train_pairs)}")
-    print(f"Validation: {len(val_pairs)}")
-    print(f"Test: {len(test_pairs)}")
-    print("Split validation successful")
+    logger.info(f"Split seed: {split_seed}")
+    logger.info(f"Train: {len(train_pairs)}")
+    logger.info(f"Validation: {len(val_pairs)}")
+    logger.info(f"Test: {len(test_pairs)}")
+    logger.info("Split validation successful")
 
     # ==========================================
     # METADATA
@@ -168,7 +182,7 @@ def main() -> None:
         label_manager.labels
     )
 
-    print("Dataset fingerprint:", fingerprint)
+    logger.debug("Dataset fingerprint: %s", fingerprint)
 
     cached_data = load_dataset_statistics(
         input_path=statistics_path,
@@ -177,7 +191,7 @@ def main() -> None:
 
     if cached_data is not None:
 
-        print("Cache Hit -> Loading saved statistics")
+        logger.info("Cache Hit -> Loading saved statistics")
 
         total_counts, image_counts = reconstruct_statistics(
             cached_data
@@ -185,7 +199,7 @@ def main() -> None:
 
     else:
 
-        print("Cache Miss -> Analyzing dataset")
+        logger.info("Cache Miss -> Analyzing dataset")
 
         mask_encoder = MaskEncoder(
             label_manager.color_to_id
@@ -221,16 +235,16 @@ def main() -> None:
     pixel_percentages = total_counts / total_pixels * 100
     image_percentages = image_counts / total_images * 100
 
-    print("\n========== DATASET SUMMARY ==========\n")
+    logger.info("DATASET SUMMARY")
 
-    print(f"Total classes: {label_manager.num_classes}")
-    print(f"Total pairs: {total_images}")
-    print(f"Total pixels: {total_pixels:,}")
-    print(f"Statistics processing time: {elapsed:.6f} seconds")
+    logger.info(f"Total classes: {label_manager.num_classes}")
+    logger.info(f"Total pairs: {total_images}")
+    logger.info(f"Total pixels: {total_pixels:,}")
+    logger.info(f"Statistics processing time: {elapsed:.6f} seconds")
 
-    print("\n========== CLASS DISTRIBUTION ==========\n")
+    logger.debug("CLASS DISTRIBUTION")
 
-    print(
+    logger.debug(
         f"{'ID':<4}"
         f"{'Class Name':<25}"
         f"{'Pixels':>18}"
@@ -239,7 +253,6 @@ def main() -> None:
         f"{'Image %':>12}"
     )
 
-    print("-" * 81)
 
     for label in label_manager.labels:
 
@@ -251,7 +264,7 @@ def main() -> None:
         image_count = image_counts[class_id]
         image_percentage = image_percentages[class_id]
 
-        print(
+        logger.debug(
             f"{class_id:<4}"
             f"{label.name:<25}"
             f"{pixel_count:>18,}"

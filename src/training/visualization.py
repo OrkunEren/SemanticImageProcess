@@ -1,4 +1,5 @@
-﻿from pathlib import Path
+import logging
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -6,6 +7,8 @@ import torch
 
 from torch import nn
 from torch.utils.data import Dataset
+
+logger = logging.getLogger("segmentation.visualization")
 
 
 def build_palette(
@@ -146,4 +149,4 @@ def save_predictions(
             output_path=output_path
         )
 
-        print(f"Prediction saved: {output_path}")
+        logger.debug(f"Prediction saved: {output_path}")

@@ -16,7 +16,8 @@ def save_checkpoint(
         train_loss: float,
         val_loss: float,
         val_metrics: dict,
-        best_miou: float
+        best_miou: float,
+        **state
 ) -> None:
 
     path.parent.mkdir(
@@ -25,6 +26,7 @@ def save_checkpoint(
     )
 
     checkpoint = {
+        **state,
         "epoch": epoch,
 
         "model_state_dict": model.state_dict(),
@@ -42,7 +44,9 @@ def save_checkpoint(
         "best_miou": best_miou
     }
 
-    torch.save(checkpoint, path)
+    tmp = path.with_suffix(".tmp")
+    torch.save(checkpoint, tmp)
+    tmp.replace(path)
 
 
 def load_checkpoint(

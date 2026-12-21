@@ -1,4 +1,5 @@
-﻿import hashlib
+import logging
+import hashlib
 import json
 from pathlib import Path
 
@@ -7,6 +8,8 @@ import numpy as np
 
 from src.data.image_processor import load_pair
 from src.data.mask_encoder import MaskEncoder
+
+logger = logging.getLogger("segmentation.dataset_cache")
 
 
 CACHE_VERSION = 1
@@ -142,10 +145,10 @@ def build_dataset_cache(
     )
 
     if cache_exists:
-        print("Dataset Cache Hit")
+        logger.info("Dataset Cache Hit")
         return cached_samples
 
-    print("Dataset Cache Miss")
+    logger.info("Dataset Cache Miss")
 
     complete_marker.unlink(missing_ok=True)
 
@@ -197,12 +200,12 @@ def build_dataset_cache(
             processed += 1
 
             if processed % 10 == 0:
-                print(
+                logger.debug(
                     f"Cached: {processed}/{total_samples}"
                 )
 
     complete_marker.touch()
 
-    print("Dataset Cache Completed")
+    logger.info("Dataset Cache Completed")
 
     return cached_samples

@@ -1,4 +1,5 @@
-﻿import json
+import logging
+import json
 from pathlib import Path
 from dataclasses import asdict
 from tkinter.filedialog import Open
@@ -7,6 +8,8 @@ from .label_manager import Label
 from numpy.typing import NDArray
 import numpy as np
 import csv
+
+logger = logging.getLogger("segmentation.metadata")
 
 def save_manifest(
         paired_files: dict[Path, Path],
@@ -93,7 +96,7 @@ def save_classes(
                 "Saved class definitions do not match CSV"
             )
 
-        print("Metadata.py -> Class definitions already saved")
+        logger.info("Metadata.py -> Class definitions already saved")
 
         return
 
@@ -108,7 +111,7 @@ def save_classes(
             indent=4,
             ensure_ascii=False,
         )
-    print("Metadata.py -> Saved new class definitions")
+    logger.info("Metadata.py -> Saved new class definitions")
 
 
 def save_dataset_statistics(
@@ -158,7 +161,7 @@ def save_dataset_statistics(
             ensure_ascii=False
         )
 
-    print("Metadata.py -> Saved dataset statistics")
+    logger.info("Metadata.py -> Saved dataset statistics")
 
 def load_dataset_statistics(
         input_path: Path,

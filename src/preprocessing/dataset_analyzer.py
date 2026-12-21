@@ -1,9 +1,12 @@
-﻿
+import logging
+
 import numpy as np
 from pathlib import Path
 from numpy.typing import NDArray
 from src.data.mask_encoder import MaskEncoder
 from src.data.image_processor import read_mask
+
+logger = logging.getLogger("segmentation.dataset_analyzer")
 
 
 class DatasetAnalyzer:
@@ -52,9 +55,8 @@ class DatasetAnalyzer:
             image_counts += (counts > 0)
 
             if index % 10 == 0:
-                print(
-                    f"Processed: {index}/{len(paired_files)}",
-                    flush=True
+                logger.debug(
+                    f"Processed: {index}/{len(paired_files)}"
                 )
 
         return total_counts, image_counts

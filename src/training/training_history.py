@@ -9,7 +9,7 @@ class TrainingHistory:
 
     def __init__(self):
 
-        self._records: list[dict] = []
+        self.records: list[dict] = []
 
     def update(
             self,
@@ -18,11 +18,13 @@ class TrainingHistory:
             val_loss: float,
             val_metrics: dict,
             train_time: float,
+            learning_rate: float,
             validation_time: float
     ) -> None:
 
         record = {
             "epoch": epoch,
+            "learning_rate": learning_rate,
             "train_loss": train_loss,
             "val_loss": val_loss,
             "pixel_accuracy": val_metrics["pixel_accuracy"],
@@ -31,11 +33,11 @@ class TrainingHistory:
             "validation_time": validation_time
         }
 
-        self._records.append(record)
+        self.records.append(record)
 
     def save_csv(self, path: Path) -> None:
 
-        if not self._records:
+        if not self.records:
             return
 
         path.parent.mkdir(
@@ -51,18 +53,18 @@ class TrainingHistory:
 
             writer = csv.DictWriter(
                 file,
-                fieldnames=list(self._records[0].keys())
+                fieldnames=list(self.records[0].keys())
             )
 
             writer.writeheader()
-            writer.writerows(self._records)
+            writer.writerows(self.records)
 
     def plot(
             self,
             output_dir: Path
     ) -> None:
 
-        if not self._records:
+        if not self.records:
             return
 
         output_dir.mkdir(
@@ -72,27 +74,27 @@ class TrainingHistory:
 
         epochs = [
             record["epoch"]
-            for record in self._records
+            for record in self.records
         ]
 
         train_losses = [
             record["train_loss"]
-            for record in self._records
+            for record in self.records
         ]
 
         val_losses = [
             record["val_loss"]
-            for record in self._records
+            for record in self.records
         ]
 
         accuracies = [
             record["pixel_accuracy"] * 100
-            for record in self._records
+            for record in self.records
         ]
 
         mean_ious = [
             record["mean_iou"] * 100
-            for record in self._records
+            for record in self.records
         ]
 
         # Loss Graph

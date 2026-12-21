@@ -1,7 +1,10 @@
-﻿from pathlib import Path
+import logging
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from src.data.image_processor import load_pair
 import json
+
+logger = logging.getLogger("segmentation.dataset_validator")
 
 VALIDATION_VERSION = 2
 
@@ -21,12 +24,11 @@ def validate_dataset(
         load_pair(image_path, mask_path)
 
         if index % 10 == 0:
-            print(
-                f"Validated: {index}/{total_pairs}",
-                flush=True
+            logger.debug(
+                f"Validated: {index}/{total_pairs}"
             )
 
-    print(f"Dataset validation completed: {total_pairs} pairs")
+    logger.info(f"Dataset validation completed: {total_pairs} pairs")
 
 
 def _validate_pair(
@@ -67,12 +69,11 @@ def validate_dataset_parallel(
             future.result()
 
             if completed % 10 == 0 or completed == total_pairs:
-                print(
-                    f"Validated: {completed}/{total_pairs}",
-                    flush=True
+                logger.debug(
+                    f"Validated: {completed}/{total_pairs}"
                 )
 
-    print(f"Dataset validation completed: {total_pairs} pairs")
+    logger.info(f"Dataset validation completed: {total_pairs} pairs")
 
 def is_validation_cached(
         input_path: Path,
