@@ -1,4 +1,4 @@
-﻿from pathlib import Path
+from pathlib import Path
 
 import torch
 
@@ -62,6 +62,10 @@ def load_checkpoint(
         map_location=device,
         weights_only=True
     )
+
+    saved_model = checkpoint.get("model_name")
+    if saved_model and saved_model != type(model).__name__:
+        raise ValueError(f"Checkpoint contains {saved_model}, requested {type(model).__name__}")
 
     model.load_state_dict(
         checkpoint["model_state_dict"]

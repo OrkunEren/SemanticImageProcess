@@ -6,16 +6,19 @@ preparation:
   validation_workers: 8
 
 training:
+  model: UNet  # UNet or SimpleCNN. Start a new run when switching.
   resume_run: null  # Folder name under outputs/runs. epochs is the total target.
   seed: 42
-  lr_patience: 3
-  lr_factor: 0.5
-  early_stop_patience: 10  # 0 disables stopping
+  lr_patience: 5
+  lr_factor: 0.7
+  min_lr: 0.00001
+  lr_cooldown: 2
+  early_stop_patience: 20  # 0 disables stopping
   augmentation: true  # Paired flips, rotation, crop and image-only brightness
   image_size: [512, 768]  # Height, width in pixels
   batch_size: 2
   num_workers: 4         # Set to 0 for single-process loading.
-  epochs: 10
+  epochs: 50
   learning_rate: 0.001
   class_weight_cap: 4.0  # 1.0 disables weighting. Otherwise cap 1 + log10(max_count / count).
   use_amp: false         # Mixed precision on CUDA only

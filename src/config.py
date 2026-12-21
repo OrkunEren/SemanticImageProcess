@@ -48,7 +48,12 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         raise ValueError("learning_rate must be positive and finite")
     if type(train.get("use_amp")) is not bool:
         raise ValueError("use_amp must be true or false")
-    for key in ("seed", "lr_patience", "early_stop_patience"):
+    # Preserve PyTorch defaults for runs saved before these options existed.
+    minimum_lr = train.setdefault("min_lr", 0.0)
+    if type(minimum_lr) not in (int, float) or not isfinite(minimum_lr) or not 0 <= minimum_lr <= rate:
+        raise ValueError("min_lr must be between 0 and learning_rate")
+    train.setdefault("lr_cooldown", 0)
+    for key in ("seed", "lr_patience", "early_stop_patience", "lr_cooldown"):
         if type(train.get(key)) is not int or train[key] < 0:
             raise ValueError(f"{key} must be a nonnegative integer")
     if type(train.get("lr_factor")) not in (int, float) or not 0 < train["lr_factor"] < 1:
@@ -63,4 +68,7 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
     cap = train.setdefault("class_weight_cap", 1.0)
     if type(cap) not in (int, float) or not isfinite(cap) or cap < 1:
         raise ValueError("class_weight_cap must be finite and at least 1")
+    # Saved runs predating model selection used SimpleCNN.
+    if train.setdefault("model", "SimpleCNN") not in ("SimpleCNN", "UNet"):
+        raise ValueError("training.model must be SimpleCNN or UNet")
     return config

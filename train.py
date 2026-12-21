@@ -17,7 +17,7 @@ from src.data.metadata import load_manifest
 from src.training.data_loader import build_dataloaders
 from src.training.trainer import train_epoch
 from src.training.class_weights import training_weights
-from src.models.simple_cnn import SimpleCNN
+from src.models.factory import build_model
 from src.preprocessing.dataset_cache import build_dataset_cache
 from src.training.validator import validate_epoch
 from src.training.visualization import save_predictions
@@ -52,7 +52,7 @@ def main(report=None, stop=None, log_handler=None):
     if not resume:
         run.mkdir(parents=True)
     if report is not None:
-        report(phase="Preprocessing", model=SimpleCNN.__name__, total=config["epochs"],
+        report(phase="Preprocessing", model=config["model"], total=config["epochs"],
                run=run.name, lr=config["learning_rate"])
     with logged_job(run / "train.log", log_handler):
         return run_training(config, project_root, run, resume, report, stop)
@@ -126,7 +126,8 @@ def run_training(config, project_root, run, resume, report, stop):
 
     # Model -> src/models
 
-    model = SimpleCNN(
+    model = build_model(
+        config["model"],
         num_classes=label_manager.num_classes
     ).to(device)
 
@@ -156,6 +157,7 @@ def run_training(config, project_root, run, resume, report, stop):
     # Training Information
 
     logger.info("TRAINING CONFIGURATION")
+    logger.info("Model: %s", config["model"])
 
     logger.info(f"Device: {device}")
 
@@ -182,7 +184,8 @@ def run_training(config, project_root, run, resume, report, stop):
 
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="max", factor=config["lr_factor"],
-        patience=config["lr_patience"], threshold=0.0
+        patience=config["lr_patience"], threshold=0.0,
+        min_lr=config["min_lr"], cooldown=config["lr_cooldown"]
     )
     checkpoint_dir = run / "checkpoints"
     history_dir = run / "history"
@@ -345,6 +348,9 @@ def run_training(config, project_root, run, resume, report, stop):
         if not math.isfinite(current_miou):
             raise ValueError("Non-finite validation mIoU")
         scheduler.step(current_miou)
+        next_lr = optimizer.param_groups[0]["lr"]
+        if next_lr != lr:
+            logger.info("Learning rate reduced from %g to %g", lr, next_lr)
         improved = current_miou > best_miou
         if improved:
             best_epoch, best_miou = epoch + 1, current_miou
@@ -360,7 +366,7 @@ def run_training(config, project_root, run, resume, report, stop):
                 best_miou=best_miou, best_epoch=best_epoch,
                 scheduler=scheduler.state_dict(), records=history.records,
                 class_weights=weights.tolist(),
-                fingerprint=fingerprint
+                model_name=config["model"], fingerprint=fingerprint
             )
             logger.debug("Checkpoint saved: %s.pt", name)
         history.save_csv(history_dir / "history.csv")
