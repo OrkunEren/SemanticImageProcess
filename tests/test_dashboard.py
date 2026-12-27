@@ -6,7 +6,21 @@ import unittest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
-from src.ui.dashboard import Dashboard
+from src.dashboard import Dashboard, TrainingWorker
+
+
+class TrainingWorkerTests(unittest.TestCase):
+    def test_batch_progress_is_coalesced_but_history_survives(self):
+        worker = TrainingWorker(None)
+        worker.publish(history=[{"epoch": 1}], phase="Training")
+        worker.publish(batch=1)
+        worker.publish(batch=2, record={"epoch": 2})
+        changes, records = worker.drain(0)
+        self.assertEqual(changes, {"phase": "Training", "batch": 2})
+        self.assertEqual(records, [{"epoch": 1}, {"epoch": 2}])
+        self.assertEqual(worker.drain(2), ({}, []))
+        worker.publish(record={"epoch": 3}, phase="Stopped")
+        self.assertEqual(worker.drain(2), ({"phase": "Stopped"}, [{"epoch": 3}]))
 
 
 class DashboardTests(unittest.TestCase):

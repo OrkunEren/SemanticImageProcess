@@ -16,12 +16,13 @@ The first command opens the desktop window and starts the configured run. Use th
 - Loss cards show running weighted means. Scores come from the most recent validation. The class panel identifies the evaluated epoch. Duration is training plus validation, excluding checkpoint and prediction output.
 - Drag panel dividers to resize. The log selector sets a minimum severity. Clear affects only the display. The window retains up to 1,000 messages. The existing console and rotating file handlers continue to use logging.yml.
 - Stop training requests an epoch boundary. The current epoch finishes validation and checkpoint writing. Closing the window requests the same stop and waits for final output. A stop before epoch one creates no checkpoint. Completed, stopped and failed runs stay visible unless a close was requested.
-- To resume, set training.resume_run to the folder name under outputs/runs and increase training.epochs above the saved epoch. Existing configuration and fingerprint checks apply. The worker restores charts from last.pt and uses the last validation scores for the class panel.
+- To resume on the same data, set `training.resume_run` to the folder name under `outputs/runs`, leave `training.init_checkpoint` null and increase `training.epochs` above the saved epoch. The worker checks the configuration and dataset fingerprint, restores charts from `last.pt` and shows the last validation scores for each class.
+- For a new run on a changed dataset, set `training.resume_run` to null and set `training.init_checkpoint` to the compatible model checkpoint. The new charts start at epoch one. Prepare any external samples before opening the dashboard.
 
 ## Implementation
 
-- train.py selects the UI only at the guarded entry point and supplies metadata, lifecycle events and existing history records. Matplotlib uses Agg for plot files. PyTorch workers never create a window.
-- src/training/trainer.py and validator.py publish the existing scalar running averages and batch counters at most five times per second plus the final batch. No tensor enters the UI.
-- src/logging_config.py attaches the optional handler after dictionary configuration. src/ui/training_worker.py contains that handler, a background training thread, a stop event and an independent two-second device poller. Transient fields are coalesced under a lock so an overloaded window skips stale samples. Short phases such as checkpoint writes may be faster than a refresh. Epoch records remain available for charts.
-- src/ui/dashboard.py owns the Qt event loop, cards, split panes and lifecycle controls. src/ui/panels.py owns the four persistent PyQtGraph plots, the class table and log controls. The UI polls at 125 ms intervals. Rendering uses CPU-side scalars only.
-- requirements.txt lists PySide6 and pyqtgraph. The optional NVML package is documented separately. No GUI package is imported by the training engine.
+- `train.py` imports the dashboard only at the interactive entry point. Matplotlib uses Agg for plot files. PyTorch workers never create a window.
+- `train.py` and `src/evaluation.py` publish scalar running averages and batch counters at most five times per second plus the final batch. No tensor enters the UI.
+- `src/config.py` attaches the optional live log handler after configuring the regular handlers.
+- `src/dashboard.py` contains the background training thread, live log handler, stop event and two-second device poller. The worker keeps only the latest progress fields under a lock and retains every completed epoch. Short phases such as checkpoint writes can finish between refreshes.
+- The Qt event loop refreshes the cards, four PyQtGraph plots, class table and log controls every 125 ms. `requirements.txt` lists PySide6 and pyqtgraph.

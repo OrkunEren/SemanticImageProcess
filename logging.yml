@@ -18,7 +18,7 @@ handlers:
     class: logging.handlers.RotatingFileHandler
     level: DEBUG
     formatter: detailed
-    # Filename is supplied per run by src/logging_config.py.
+    # Filename is supplied per run by src/config.py.
     encoding: utf-8
     maxBytes: 5242880
     backupCount: 3

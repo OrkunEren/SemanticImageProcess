@@ -1,12 +1,20 @@
-"""Qt is loaded only by the interactive training entry point."""
+"""Desktop dashboard and its thread boundary. Only the interactive launch imports Qt."""
+
+from collections import deque
+import logging
 import math
 import threading
 import time
+import traceback
 
-from PySide6 import QtCore as C, QtWidgets as W
+from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
+import pyqtgraph as pg
 
-from .panels import Charts, Classes, LogPanel, TEAL, AMBER, BLUE
-from .training_worker import TrainingWorker, monitor
+
+TEAL = "#4ddbc1"
+BLUE = "#85afff"
+AMBER = "#ffc37a"
+COLORS = {10: "#93a5bc", 20: "#86c7ff", 30: AMBER, 40: "#ff8390", 50: "#ef92ff"}
 
 
 STYLE = """
@@ -33,6 +41,248 @@ QScrollBar:vertical {background:#0d1724; width:11px;}
 QScrollBar::handle:vertical {background:#364962; min-height:22px; border-radius:4px;}
 QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
 """
+
+
+class LiveLog(logging.Handler):
+    """Queue bounded, formatted messages for the Qt thread."""
+
+    def __init__(self):
+        super().__init__()
+        self.lines = deque(maxlen=1000)
+        self.setFormatter(logging.Formatter(
+            "%(asctime)s  %(levelname)-8s  %(name)s  %(message)s", "%H:%M:%S"))
+
+    def emit(self, record):
+        self.lines.append((record.levelno, self.format(record)[:12000]))
+
+    def drain(self):
+        with self.lock:
+            lines = list(self.lines)
+            self.lines.clear()
+        return lines
+
+
+class TrainingWorker(threading.Thread):
+    """Coalesce progress under a lock, retaining every completed epoch for the plots."""
+
+    def __init__(self, train):
+        super().__init__(name="training")
+        self.train = train
+        self.stop = threading.Event()
+        self.done = threading.Event()
+        self.logs = LiveLog()
+        self.lock = threading.Lock()
+        self.pending = {}
+        self.history = []
+
+    def publish(self, **fields):
+        with self.lock:
+            if "history" in fields:
+                self.history = fields.pop("history")
+            if "record" in fields:
+                self.history.append(fields.pop("record"))
+            self.pending.update(fields)
+
+    def drain(self, offset):
+        with self.lock:
+            changes, self.pending = self.pending, {}
+            return changes, self.history[offset:]
+
+    def run(self):
+        try:
+            phase = self.train(self.publish, self.stop, self.logs)
+            self.publish(phase=phase)
+        except BaseException:
+            self.publish(phase="Failed", error=traceback.format_exc())
+        finally:
+            self.done.set()
+
+
+def monitor(worker):
+    """Only query the allocator after the training thread initialized CUDA."""
+    import torch
+
+    nv = handle = None
+    try:
+        while not worker.done.wait(2):
+            if not torch.cuda.is_initialized():
+                continue
+            try:
+                props = torch.cuda.get_device_properties(0)
+                if nv is None:
+                    nv = False
+                    try:
+                        import pynvml
+                        pynvml.nvmlInit()
+                        nv = pynvml
+                        handle = nv.nvmlDeviceGetHandleByUUID(str(props.uuid))
+                    except Exception:
+                        pass
+                util = temp = "—"
+                if handle is not None:
+                    try:
+                        util = f"{nv.nvmlDeviceGetUtilizationRates(handle).gpu}%"
+                    except Exception:
+                        pass
+                    try:
+                        temp = f"{nv.nvmlDeviceGetTemperature(handle, 0)} °C"
+                    except Exception:
+                        pass
+                gib = 1024 ** 3
+                worker.publish(gpu=(props.name, util, temp,
+                                    torch.cuda.memory_allocated(0) / gib,
+                                    torch.cuda.memory_reserved(0) / gib,
+                                    props.total_memory / gib))
+            except Exception:
+                return  # Telemetry is optional.
+    finally:
+        if nv:
+            try:
+                nv.nvmlShutdown()
+            except Exception:
+                pass
+
+
+class Charts(W.QWidget):
+    def __init__(self):
+        super().__init__()
+        grid = W.QGridLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        self.axes = []
+        self.curves = {}
+        self.records = []
+        for i, (title, series) in enumerate([
+            ("Loss", [("train_loss", "Train", TEAL), ("val_loss", "Validation", AMBER)]),
+            ("Scores · %", [("mean_iou", "mIoU", TEAL), ("pixel_accuracy", "Accuracy", BLUE)]),
+            ("Learning rate", [("learning_rate", "", BLUE)]),
+            ("Epoch time · s", [("duration", "", AMBER)])
+        ]):
+            plot = pg.PlotWidget(background="#111d2b")
+            if len(series) > 1:
+                title += "   " + "   ".join(
+                    f'<span style="color:{color}">● {name}</span>'
+                    for _, name, color in series
+                )
+            plot.setTitle(title, color="#e3eaf5", size="10pt")
+            plot.showGrid(x=True, y=True, alpha=0.13)
+            plot.setMouseEnabled(x=False, y=False)
+            plot.hideButtons()
+            plot.setMenuEnabled(False)
+            plot.getAxis("bottom").setLabel("Epoch")
+            plot.getAxis("bottom").setTickSpacing(1, 1)
+            plot.getAxis("left").enableAutoSIPrefix(False)
+            plot.setMinimumSize(225, 140)
+            if i == 2:
+                self.rate_plot = plot
+            for key, label, color in series:
+                self.curves[key] = plot.plot(name=label or None, pen=pg.mkPen(color, width=2),
+                                             symbol="o", symbolSize=5, symbolBrush=color,
+                                             symbolPen=None)
+            grid.addWidget(plot, i // 2, i % 2)
+            self.axes.append(plot.getAxis("bottom"))
+
+    def append(self, records):
+        self.records.extend(records)
+        x = [r["epoch"] for r in self.records]
+        for key, curve in self.curves.items():
+            if key == "duration":
+                y = [r["train_time"] + r["validation_time"] for r in self.records]
+            else:
+                scale = 100 if key in ("mean_iou", "pixel_accuracy") else 1
+                y = [r.get(key, math.nan) * scale for r in self.records]
+            curve.setData(x, y)
+            if key == "learning_rate" and any(math.isfinite(v) for v in y):
+                peak = max(v for v in y if math.isfinite(v))
+                self.rate_plot.setYRange(0, max(peak * 1.2, 1e-12), padding=0)
+        step = max(1, math.ceil(x[-1] / 7))
+        for axis in self.axes:
+            axis.setTickSpacing(step, step)
+
+
+class LogPanel(W.QFrame):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("box")
+        self.lines = deque(maxlen=1000)
+        layout = W.QVBoxLayout(self)
+        row = W.QHBoxLayout()
+        layout.addLayout(row)
+        row.addWidget(W.QLabel("EVENT LOG"))
+        row.addStretch()
+        self.level = W.QComboBox()
+        for level in COLORS:
+            self.level.addItem(logging.getLevelName(level) + " +", level)
+        self.level.setCurrentIndex(1)
+        self.follow = W.QCheckBox("Auto-scroll")
+        self.follow.setChecked(True)
+        clear = W.QPushButton("Clear")
+        for widget in (self.level, self.follow, clear):
+            row.addWidget(widget)
+        self.view = W.QPlainTextEdit()
+        self.view.setReadOnly(True)
+        self.view.setMaximumBlockCount(1000)
+        self.view.setFont(G.QFont("Consolas", 9))
+        layout.addWidget(self.view)
+        clear.clicked.connect(self.clear)
+        self.level.currentIndexChanged.connect(self.refresh)
+
+    def clear(self):
+        self.lines.clear()
+        self.view.clear()
+
+    def refresh(self):
+        self.view.clear()
+        self.draw(self.lines)
+
+    def draw(self, lines):
+        bar = self.view.verticalScrollBar()
+        old = bar.value()
+        cursor = G.QTextCursor(self.view.document())
+        cursor.movePosition(G.QTextCursor.MoveOperation.End)
+        cursor.beginEditBlock()
+        for level, text in lines:
+            if level >= self.level.currentData():
+                fmt = G.QTextCharFormat()
+                fmt.setForeground(G.QColor(COLORS.get(level, "#ffffff")))
+                cursor.insertText(text + "\n", fmt)
+        cursor.endEditBlock()
+        bar.setValue(bar.maximum() if self.follow.isChecked() else old)
+
+
+class Classes(W.QTableWidget):
+    def __init__(self):
+        super().__init__(0, 4)
+        self.setHorizontalHeaderLabels(["ID", "Class", "Weight", "IoU"])
+        self.verticalHeader().hide()
+        self.verticalHeader().setDefaultSectionSize(26)
+        self.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setSelectionMode(W.QAbstractItemView.SelectionMode.NoSelection)
+        self.setShowGrid(False)
+        self.setAlternatingRowColors(True)
+        self.setColumnWidth(0, 34)
+        self.setColumnWidth(1, 100)
+        self.setColumnWidth(2, 64)
+        self.horizontalHeader().setStretchLastSection(True)
+        self.setMinimumWidth(315)
+
+    def setup(self, labels, weights):
+        self.setRowCount(len(labels))
+        for i, (name, weight) in enumerate(zip(labels, weights)):
+            for column, value in enumerate([str(i), name, f"{weight:.3f}"]):
+                self.setItem(i, column, W.QTableWidgetItem(value))
+            bar = W.QProgressBar()
+            bar.setRange(0, 10000)
+            bar.setValue(0)
+            bar.setFormat("—")
+            bar.setObjectName("iou")
+            self.setCellWidget(i, 3, bar)
+
+    def scores(self, values):
+        for i, value in enumerate(values):
+            bar = self.cellWidget(i, 3)
+            valid = math.isfinite(value)
+            bar.setValue(round(value * 10000) if valid else 0)
+            bar.setFormat(f"{value:.2%}" if valid else "—")
 
 
 def clock(seconds):
@@ -181,6 +431,7 @@ class Dashboard(W.QMainWindow):
             event.accept()
 
     def tick(self):
+        """Consume a progress snapshot on the Qt thread and refresh the visible controls."""
         finished = self.worker.done.is_set()
         changes, records = self.worker.drain(len(self.charts.records))
         lines = self.worker.logs.drain()
