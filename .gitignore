@@ -1,6 +1,8 @@
 # Python cache
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
 
 # Virtual environment
 .venv/
@@ -13,6 +15,7 @@ dataset_cache/
 outputs/
 
 # Dataset
+/datasets/
 DroneImageDataset/
 external_data/
 

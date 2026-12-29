@@ -12,15 +12,16 @@ from time import perf_counter
 import cv2
 import numpy as np
 
+from src import PROJECT_ROOT as ROOT
 from src.config import load_config, logged_job
+from src.hf_import import import_huggingface, survey_huggingface
 from src.label_pool import prepare_global
 from src.data_io import (
-    LINKS, DatasetFileManager, MaskEncoder, import_huggingface, global_labels, survey_huggingface,
+    LINKS, MaskEncoder, collect_pairs, global_labels,
     load_dataset_statistics, load_pair, read_mask, reconstruct_statistics,
     save_classes, save_dataset_statistics, save_manifest, split_dataset,
 )
 
-ROOT = Path(__file__).resolve().parent
 VALIDATION_VERSION = 2
 logger = logging.getLogger("segmentation.prepare_dataset")
 
@@ -48,7 +49,9 @@ def _match_count(matcher, left, right):
 
     src = a[[match.queryIdx for match in matches]]
     dst = b[[match.trainIdx for match in matches]]
+
     transform, mask = cv2.estimateAffinePartial2D(src, dst, ransacReprojThreshold=4)
+
     if transform is None or not 0.4 < np.linalg.norm(transform[0, :2]) < 2.5:
         return 0
     inliers = mask.ravel() > 0
@@ -207,7 +210,7 @@ def prepare():
     metadata = ROOT / "metadata"
     config = load_config()["preparation"]
     labels = global_labels(ROOT)
-    pairs = DatasetFileManager(training / "images", training / "gt/semantic/label_images").collect_files()
+    pairs = collect_pairs(training / "images", training / "gt/semantic/label_images")
 
     start = perf_counter()
     _validate(pairs, metadata / "dataset_validation.json", config["validation_workers"])

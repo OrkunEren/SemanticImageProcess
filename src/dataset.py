@@ -1,12 +1,14 @@
 """Cache image pairs and feed batches to PyTorch. No downloads or training on import."""
 import csv
-from collections import OrderedDict
 import hashlib
+import io
 import json
 import logging
-from pathlib import Path
 import random
 import shutil
+from collections import OrderedDict
+from functools import lru_cache
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -14,7 +16,13 @@ from PIL import Image
 import torch
 from torch.utils.data import Dataset, DataLoader, RandomSampler, get_worker_info
 
-from .data_io import IGNORE_INDEX, MaskEncoder, is_external, load_pair
+from . import sampling
+from .d16 import SOURCE_MAP
+from .data_io import (
+    IGNORE_INDEX, NATIVE_OFFSETS, MaskEncoder, code, global_labels, is_external, load_pair, offsets,
+    weights_from_counts,
+)
+from .label_pool import SOURCES
 
 logger = logging.getLogger("segmentation.dataset")
 CACHE_VERSION = 1
@@ -42,16 +50,6 @@ def get_cache_fingerprint(samples: Samples, color_to_id: dict, image_size: tuple
     if patch_mode:
         data["native_patch_version"] = 1
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
-
-
-def offsets(length, size):
-    """Shift the last tile inward so no pixels at the image edge are dropped."""
-    if not 0 < size <= length:
-        raise ValueError(f"Patch dimension {size} is invalid for axis of length {length}")
-    starts = list(range(0, length - size + 1, size))
-    if starts[-1] != length - size:
-        starts.append(length - size)
-    return starts
 
 
 def patch_plan(samples: Samples, size):
@@ -274,41 +272,9 @@ class SegmentationDataset(Dataset):
             image = np.clip(image.astype(np.float32) * gain, 0, 255).astype(np.uint8)
 
         pixels = torch.from_numpy(np.ascontiguousarray(image)).permute(2, 0, 1).float()
-        return pixels.div_(255.0), torch.from_numpy(np.ascontiguousarray(mask)).long()
-
-
-def _balanced_halves(groups, counts, priority, seed):
-    """Partition each image once per two epochs, without replacement."""
-    rng = random.Random(seed)
-    frequency = (counts > 0).sum(axis=0)
-    rank = np.argsort(frequency)
-    scale = np.sqrt(np.maximum(frequency, 1))
-    priority = list(priority)
-    delta = np.zeros(len(frequency))
-    halves = ([], [])
-
-    def key(index):
-        hist = counts[index]
-        rare = next(c for c in rank if hist[c])
-        return tuple(hist[priority] > 0), rare, tuple(hist[priority]), hist[rare]
-
-    for start, size in groups:
-        indices = list(range(start, start + size))
-        rng.shuffle(indices)
-        indices.sort(key=key)
-        # Adjacent tiles with similar content go to opposite halves. Choose the
-        # orientation that best balances class presence across the whole pool.
-        options = []
-        for parity in (0, 1):
-            a, b = indices[parity::2], indices[1-parity::2]
-            diff = delta + (counts[a] > 0).sum(0) - (counts[b] > 0).sum(0)
-            cost = 5 * np.abs(diff[priority]).sum() + (np.abs(diff) / scale).sum()
-            gap = abs(len(halves[0]) + len(a) - len(halves[1]) - len(b))
-            options.append((gap, cost, rng.random(), a, b, diff))
-        _, _, _, first, second, delta = min(options)
-        halves[0].extend(first)
-        halves[1].extend(second)
-    return halves
+        # A flipped single row may be contiguous but still have a negative stride.
+        target = torch.from_numpy(mask.copy(order="C")).long()
+        return pixels.div_(255.0), target
 
 
 class EpochSampler(RandomSampler):
@@ -316,16 +282,31 @@ class EpochSampler(RandomSampler):
 
     def set_epoch(self, seed):
         self.seed = seed % (2**32)
-        self._order = None
         data = self.data_source
+        if isinstance(data, _B10Dataset):
+            requested = (self.seed - data.sampling_seed) % (2**32) + 1
+            if requested > data.epochs:
+                raise ValueError("B epoch outside the run")
+            if not hasattr(self, "_plans") or requested < self._planned_epoch:
+                self._plans = sampling.b_plans(data, data.sampling_seed, data.epochs)
+                self._planned_epoch = 0
+            while self._planned_epoch < requested:
+                self._order, self.audit = next(self._plans)
+                self._planned_epoch += 1
+            return
+        self._order = None
         if getattr(data, "sampling_seed", None) is not None:
             phase = (self.seed - data.sampling_seed) % 2
             cycle = (self.seed - phase) % (2**32)
             if getattr(self, "_cycle", None) != cycle:
-                self._halves = _balanced_halves(data.groups, data.tile_counts, data.priority, cycle)
+                self._halves = sampling.balanced_halves(data.groups, data.tile_counts, data.priority, cycle)
+                self._halves = sampling.class_aware_halves(
+                    self._halves, data.groups, data.focus_counts, data.focus,
+                    data.class_aware_fraction, data.sampling_seed, cycle, data.priority,
+                )
                 self._cycle = cycle
             chosen = self._halves[phase] or self._halves[1 - phase]  # Single-tile dataset
-            self._order = data.mixed_order(chosen, self.seed)
+            self._order = sampling.mixed_order(data, chosen, self.seed)
 
     def __len__(self):
         if getattr(self, "_order", None) is not None:
@@ -361,6 +342,9 @@ def _loaders(train, validation, batch_size, num_workers):
     options = dict(batch_size=batch_size, num_workers=num_workers, persistent_workers=num_workers > 0,
                    pin_memory=True)
     train_loader = DataLoader(train, sampler=sampler, generator=torch.Generator(), **options)
+    if isinstance(validation, _B10Dataset) and num_workers:
+        # Sequential scoring needs only one decoder for a contiguous run of tiles.
+        options["num_workers"] = 1
     val_loader = DataLoader(validation, shuffle=False, generator=torch.Generator(), **options)
     return train_loader, val_loader
 
@@ -377,17 +361,7 @@ def training_weights(train_samples, num_classes, cap):
         if histogram[num_classes:IGNORE_INDEX].any():
             raise ValueError(f"Invalid class mask: {path}")
         counts += histogram[:num_classes]
-    return _weights_from_counts(counts, cap)
-
-
-def _weights_from_counts(counts, cap):
-    if not counts.any():
-        raise ValueError("No training pixels")
-
-    weights = np.ones(len(counts), dtype=np.float32)
-    present = counts > 0
-    weights[present] = np.minimum(cap, 1 + np.log10(counts.max() / counts[present]))
-    return torch.from_numpy(weights)
+    return torch.from_numpy(weights_from_counts(counts, cap))
 
 
 def _global_mask(path, ignored=()):
@@ -403,88 +377,152 @@ def _global_mask(path, ignored=()):
     return ids
 
 
+def _histogram(tile):
+    """OpenCV uses float32 bins. Count larger tiles with integer arithmetic."""
+    if tile.size > 2**24:
+        return np.bincount(tile.ravel(), minlength=256)
+    return cv2.calcHist([tile], [0], None, [256], [0, 256]).ravel().astype(np.int64)
+
+
+@lru_cache(maxsize=1)
+def _source_encoder(root):
+    # Build the 16 MiB RGB lookup table once per worker, outside the pickled dataset.
+    return MaskEncoder(global_labels(root).color_to_id)
+
+
+def _d16_mask(root, path, row):
+    """Keep source IDs distinct. The global pool merges some labels D16 still needs."""
+    payload = (root / "datasets" / row["mask"]).read_bytes()
+    if hashlib.sha256(payload).hexdigest() != row["mask_sha256"]:
+        raise ValueError(f"Source mask changed: {row['mask']}")
+    source = row["source"]
+    if source == "DroneImageDataset":
+        bgr = cv2.imdecode(np.frombuffer(payload, np.uint8), cv2.IMREAD_UNCHANGED)
+        if bgr is None or bgr.ndim != 3 or bgr.shape[2] != 3:
+            raise ValueError(f"Invalid RGB mask: {row['mask']}")
+        return _source_encoder(root).encode(bgr[:, :, ::-1]).astype(np.uint8)
+
+    # Preserve palette indices for MESSI. Codes 32..47 and 64..71 keep the source.
+    mode, limit, person, prefix = ("P", 16, 5, "M") if source == "MESSI" else ("L", 8, 6, "U")
+    with Image.open(io.BytesIO(payload)) as im:
+        if im.mode != mode or im.format != "PNG":
+            raise ValueError(f"Invalid {source} mask: {row['mask']}")
+        raw = np.array(im)
+    if np.any((raw >= limit) & (raw != IGNORE_INDEX)):
+        raise ValueError(f"Unknown {source} ID: {row['mask']}")
+    if row["split"] == "train" and row.get("pilot_key"):
+        reviewed = _global_mask(path)
+        raw[(raw == person) & (reviewed == IGNORE_INDEX)] = IGNORE_INDEX
+    lut = np.arange(256, dtype=np.uint8)
+    lut[:limit] += NATIVE_OFFSETS[prefix]
+    return cv2.LUT(raw, lut)
+
+
+def _sampling_maps(root, num_classes):
+    """Balance halves in the 23-class pool. Only exact D16 labels earn extra slots."""
+    from .label_pool import _schema
+
+    labels, _, maps, _, _ = _schema(root)
+    if labels.num_classes != num_classes:
+        raise ValueError("D16 sampling requires the full global label pool")
+    global_ids = np.full(256, IGNORE_INDEX, dtype=np.uint8)
+    exact_ids = global_ids.copy()
+    for name, table in maps.items():
+        for native in np.flatnonzero(table < 254):
+            label = f"{name[0]}{native:02d}"
+            global_ids[code(label)] = table[native]
+            if len(SOURCE_MAP.get(label, [])) == 1:
+                exact_ids[code(label)] = table[native]
+    return global_ids, exact_ids
+
+
+def _pool_counts(histogram, lookup, num_classes):
+    """Accumulate source-code counts into global bins, dropping ignore bin 255."""
+    if lookup is None:
+        return histogram[:num_classes].copy()
+    totals = np.bincount(lookup, weights=histogram, minlength=256)
+    return totals[:num_classes].astype(np.int64)
+
+
 class _GlobalDataset(SegmentationDataset):
     """Index usable tiles once. Mixed batches cache one frame per batch slot."""
 
-    def __init__(self, pairs, split, config, num_classes, ignored=(), *, scenes=None, priority=()):
+    def __init__(self, pairs, split, config, num_classes, ignored=(), *, scenes=None, priority=(),
+                 focus=(), d16_root=None, source_rows=None):
         self.native = config["input_mode"] == "patch"
         self.ignored = ignored
         self.height, self.width = config["patch_size" if self.native else "image_size"]
         self.batch_size = config["batch_size"]
         self.workers = max(1, config["num_workers"])
-        self.counts = np.zeros(num_classes, dtype=np.int64)
+        self.d16_root = d16_root
+        self.source_rows = source_rows
+        self.frame_shapes = {}
+        self.counts = np.zeros(256 if d16_root else num_classes, dtype=np.int64)
         self.groups = []
         sampling = split == "train" and self.native and config.get("patch_sampling", False)
         self.sampling_seed = config["seed"] if sampling else None
         self.scenes = scenes or {}
         self.priority = priority
+        self.focus = tuple(focus)
+        self.class_aware_fraction = config.get("class_aware_fraction", 0.0) if sampling else 0.0
+        if self.class_aware_fraction and not self.focus:
+            raise ValueError("Class-aware sampling needs at least one target class")
         self._frames = OrderedDict()
         self._capacity = self.batch_size if sampling else 1
         tile_counts = []
+        focus_counts = []
+        global_ids = exact_ids = None
+        if d16_root and split == "train":
+            global_ids, exact_ids = _sampling_maps(d16_root, num_classes)
         samples = []
         for image, mask in pairs:
-            ids = _global_mask(mask, self.ignored)
+            ids = self._read_mask(mask)
             with Image.open(image) as rgb:
                 if rgb.size != ids.shape[::-1]:
                     raise ValueError(f"Image/mask size mismatch: {image}, {mask}")
-            if np.any((ids >= num_classes) & (ids != IGNORE_INDEX)):
+            if not d16_root and np.any((ids >= num_classes) & (ids != IGNORE_INDEX)):
                 raise ValueError(f"Unknown global class ID: {mask}")
             if self.native:
                 ys, xs = offsets(ids.shape[0], self.height), offsets(ids.shape[1], self.width)
             else:
                 ids = cv2.resize(ids, (self.width, self.height), interpolation=cv2.INTER_NEAREST)
                 ys = xs = [0]
+            self.frame_shapes[image] = ids.shape
             start = len(samples)
             for y in ys:
                 for x in xs:
                     tile = ids[y:y+self.height, x:x+self.width]
-                    if np.all(tile == IGNORE_INDEX):
-                        continue
-                    samples.append((image, mask, y, x))
                     if split == "train":
-                        if tile.size <= 2**24:
-                            hist = cv2.calcHist([tile], [0], None, [256], [0, 256])
-                            counts = hist.ravel()[:num_classes].astype(np.int64)
-                        else:
-                            counts = np.bincount(tile.ravel(), minlength=num_classes)[:num_classes]
-                        self.counts += counts
+                        hist = _histogram(tile)
+                        counts = _pool_counts(hist, global_ids, num_classes)
+                        if not counts.any():
+                            continue
+                        self.counts += hist if d16_root else counts
                         if sampling:
                             tile_counts.append(counts)
+                        if sampling and d16_root:
+                            focus_counts.append(_pool_counts(hist, exact_ids, num_classes))
+                    elif not d16_root and np.all(tile == IGNORE_INDEX):
+                        continue
+                    # D16 validation includes void tiles for full-frame stitching.
+                    samples.append((image, mask, y, x))
             if len(samples) > start:
                 self.groups.append((start, len(samples) - start))
         if not samples:
             raise ValueError(f"No usable global samples for {split}")
         self.tile_counts = np.stack(tile_counts) if sampling else None
+        self.focus_counts = np.stack(focus_counts) if focus_counts else self.tile_counts
         super().__init__(samples, augment=split == "train" and config["augmentation"],
                          native_patches=self.native)
 
-    def mixed_order(self, selected, seed):
-        """Spread a stream of adjacent scene blocks across the columns of each batch."""
-        rng = random.Random(seed)
-        by_scene = {}
-        for idx in selected:
-            image = self._samples[idx][0]
-            scene = self.scenes.get(image, image)
-            by_scene.setdefault(scene, {}).setdefault(image, []).append(idx)
-        scenes = list(by_scene.values())
-        rng.shuffle(scenes)
-        stream = []
-        for scene in scenes:
-            frames = list(scene.values())
-            rng.shuffle(frames)
-            for frame in frames:
-                rng.shuffle(frame)
-                stream.extend(frame)
-        # Two slots in a batch are at least floor(N / B) apart in the stream.
-        # A scene no larger than that cannot occur twice in the same batch.
-        rows, extra = divmod(len(stream), self.batch_size)
-        order = [0] * len(stream)
-        start = 0
-        for column in range(min(self.batch_size, len(stream))):
-            end = start + rows + (column < extra)
-            order[column::self.batch_size] = stream[start:end]
-            start = end
-        return order
+    def _read_mask(self, path):
+        if self.d16_root:
+            return _d16_mask(self.d16_root, path, self.source_rows[path])
+        return _global_mask(path, self.ignored)
+
+    def tile_info(self, index):
+        image, _, y, x = self._samples[index]
+        return image, y, x, *self.frame_shapes[image]
 
     def shuffled_patches(self, generator, order=None):
         if order is None:
@@ -501,14 +539,17 @@ class _GlobalDataset(SegmentationDataset):
             yield from order[start:start+self.batch_size]
         yield from order[batches*self.batch_size:]
 
+    def _read_pair(self, image, mask):
+        rgb = cv2.imread(str(image), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+        return rgb, self._read_mask(mask)
+
     def _load(self, index):
         image, mask, y, x = self._samples[index]
         key = image, mask
         if key not in self._frames:
             if len(self._frames) >= self._capacity:
                 self._frames.popitem(last=False)
-            rgb = cv2.imread(str(image), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
-            ids = _global_mask(mask, self.ignored)
+            rgb, ids = self._read_pair(image, mask)
             if rgb is None or rgb.shape[:2] != ids.shape:
                 raise ValueError(f"Unreadable or mismatched global pair: {image}, {mask}")
             if not self.native:
@@ -521,15 +562,41 @@ class _GlobalDataset(SegmentationDataset):
         return rgb[roi], ids[roi]
 
 
+def _source_rows(root, samples):
+    """Match global paths to original source masks, checking the split before opening files."""
+    from .label_pool import OUTPUT, _catalog
+
+    rows = {}
+    for row in _catalog(root):
+        if row["split"] in ("train", "validation"):
+            rows[root / OUTPUT / row["mask"]] = row
+    for split in ("train", "validation"):
+        for image, mask in samples[split]:
+            row = rows.get(mask)
+            if not row or row["split"] != split or image != root / "datasets" / row["photo"]:
+                raise ValueError(f"Invalid D16 pair for {split}: {image}, {mask}")
+    return rows
+
+
 def build_global_dataloaders(samples: Samples, config: dict, num_classes: int, ignored=(),
-                             *, scenes=None, priority=()):
-    """Use the unified training/validation manifests without creating a disk patch cache."""
+                             *, scenes=None, priority=(), focus=(), d16_root=None):
+    """Return train and validation loaders, plus global weights or D16 source counts."""
+    rows = None
+    if config.get("taxonomy") == "d16":
+        if not d16_root or ignored or config["input_mode"] != "patch":
+            raise ValueError("D16 requires the project root, native patches and its own ignore rules")
+        rows = _source_rows(d16_root, samples)
+    else:
+        d16_root = None
     train = _GlobalDataset(samples["train"], "train", config, num_classes, ignored,
-                           scenes=scenes, priority=priority)
-    validation = _GlobalDataset(samples["validation"], "validation", config, num_classes, ignored)
-    weights = _weights_from_counts(train.counts, config["class_weight_cap"])
+                           scenes=scenes, priority=priority, focus=focus, d16_root=d16_root, source_rows=rows)
+    validation = _GlobalDataset(samples["validation"], "validation", config, num_classes, ignored,
+                                d16_root=d16_root, source_rows=rows)
+    statistics = train.counts
+    if not d16_root:
+        statistics = torch.from_numpy(weights_from_counts(train.counts, config["class_weight_cap"]))
     loaders = _loaders(train, validation, config["batch_size"], config["num_workers"])
-    return *loaders, weights
+    return *loaders, statistics
 
 
 def batch_mass(masks, weights):
@@ -538,3 +605,127 @@ def batch_mass(masks, weights):
         return (masks != IGNORE_INDEX).sum().item()
     counts = torch.bincount(masks.reshape(-1), minlength=len(weights))
     return (counts[:len(weights)] * weights).sum().item()
+
+
+class _B10Dataset(_GlobalDataset):
+    """Reuse the native tile reader, augmentation and scene-mixed batch order."""
+
+    def __init__(self, root, config, rows, split, manifest_hash):
+        from .d10 import DATA, LOOKUP, INDEX_SHA, data_path
+        self.mix = data_path(config) != DATA
+        self.root = root
+        self.rows = [r for r in rows if r["split"] == split]
+        self.native = True
+        self.d16_root = None
+        self.ignored = ()
+        self.size = self.height, self.width = tuple(config["patch_size"])
+        self.batch_size = config["batch_size"]
+        self.workers = max(1, config["num_workers"])
+        training = split == "train"
+        self.sampling_seed = config["seed"] if training else None
+        self.epochs = config["epochs"]
+        self._frames = OrderedDict()
+        self._capacity = self.batch_size if training else 1
+        self.frame_shapes = {}
+        samples, coordinates = [], []
+        self.digests = {}
+        for j, row in enumerate(self.rows):
+            image, mask = (root / "datasets" / row[key] for key in ("photo", "mask"))
+            if not image.is_file() or not mask.is_file():
+                raise FileNotFoundError(row["id"])
+            self.digests[image], self.digests[mask] = row["photo_sha256"], row["sha256"]
+            h, w = int(row["height"]), int(row["width"])
+            self.frame_shapes[image] = (h, w)
+            for y in offsets(h, self.height):
+                for x in offsets(w, self.width):
+                    coordinates.append((j, y, x))
+                    samples.append((image, mask, y, x))
+        self.xy = np.asarray(coordinates, dtype=np.int32)
+        if not samples:
+            raise ValueError("Empty B split")
+        if training and self.mix:
+            from .d10_mix import indexed_samples
+            samples = indexed_samples(self, root / data_path(config), manifest_hash)
+            self.scene_ids = sampling.sampling_scenes(root, self.rows)
+            self.scenes = {root / "datasets" / r["photo"]: self.scene_ids[j]
+                           for j, r in enumerate(self.rows)}
+        elif training:
+            # Compact native histograms are for sampling only, never targets.
+            payload = (root / DATA / "patch_index.npz").read_bytes()
+            if hashlib.sha256(payload).hexdigest() != INDEX_SHA:
+                raise ValueError("Training patch index changed")
+            with np.load(io.BytesIO(payload), allow_pickle=False) as index:
+                if str(index["manifest"]) != manifest_hash or not np.array_equal(self.xy, index["xy"]):
+                    raise ValueError("B patch coordinates or manifest changed")
+                self.h, self.hard = index["tiles"], index["hard"]
+            source_offsets = {name: NATIVE_OFFSETS[name[0]] for name in SOURCES}
+            base = np.array([source_offsets[row["source"]] for row in self.rows])[self.xy[:, 0]]
+            self.counts = np.zeros((len(self.xy), 10), np.int64)
+            for k in range(24):
+                mapped = LOOKUP[base + k]
+                take = mapped != 255
+                self.counts[take, mapped[take]] += self.h[take, k]
+            if not self.counts.sum(0).all():
+                raise ValueError("Missing B class in training tiles")
+        SegmentationDataset.__init__(self, samples, augment=training and config["augmentation"],
+                                     native_patches=True)
+
+    def read_frame(self, index):
+        """Read a verified full B frame (BGR and final labels), without augmentation."""
+        row = self.rows[index]
+        return self._read_pair(self.root / "datasets" / row["photo"],
+                               self.root / "datasets" / row["mask"])
+
+    def _read_pair(self, image, mask):
+        def read(path, flags):
+            payload = path.read_bytes()
+            if hashlib.sha256(payload).hexdigest() != self.digests[path]:
+                raise ValueError(f"File changed after validation: {path}")
+            return cv2.imdecode(np.frombuffer(payload, np.uint8), flags)
+        bgr = read(image, cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+        labels = read(mask, cv2.IMREAD_UNCHANGED)
+        if labels is None or labels.shape != self.frame_shapes[image] or labels.dtype != np.uint8:
+            raise ValueError(f"Invalid B target: {mask}")
+        return bgr, labels
+
+
+def b_dataset(root, config, split):
+    """Join original photos and final B masks using the validated project catalog."""
+    from .d10 import DATA, GROUPS, LOOKUP, NAMES, data_path
+    from .label_pool import _catalog
+
+    folder = root / data_path(config)
+    if folder != root / DATA:
+        from .d10_mix import VALIDATION_SHA, catalog
+        info, rows = catalog(folder, NAMES, GROUPS)
+        ds = _B10Dataset(root, config, rows, split, info["manifest_sha256"])
+        if len(ds.rows) != info["splits"][split]["frames"]:
+            raise ValueError("B split count changed")
+        return ds, VALIDATION_SHA
+    info = json.loads((folder / "validation.json").read_bytes())
+    payload = (folder / "manifest.csv").read_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    if (info["status"] != "passed" or info["dataset"] != DATA.name or info["manifest_sha256"] != digest
+            or info["lookup"] != LOOKUP.tolist() or info["names"] != NAMES
+            or info["groups"] != [list(g) for g in GROUPS]):
+        raise ValueError("Incompatible B manifest")
+    rows = list(csv.DictReader(io.StringIO(payload.decode("utf-8-sig"))))
+    for row, raw in zip(rows, _catalog(root), strict=True):
+        if (any(row[k] != raw[k] for k in ("source", "id", "split", "group", "photo", "width", "height", "photo_sha256"))
+                or row["native_sha256"] != raw["mask_sha256"] or row["mask"] != DATA.name + "/" + raw["mask"]):
+            raise ValueError("B data does not match datasets/pairs.csv")
+    ds = _B10Dataset(root, config, rows, split, digest)
+    if len(ds.rows) != info["splits"][split]["frames"]:
+        raise ValueError("B split count changed")
+    return ds, digest
+
+
+def b_loaders(root, config):
+    train, digest = b_dataset(root, config, "train")
+    validation, other = b_dataset(root, config, "validation")
+    if digest != other:
+        raise ValueError("Dataset changed during setup")
+    counts = train.weight_counts if train.mix else train.counts.sum(0)
+    weights = torch.from_numpy(weights_from_counts(counts, config["class_weight_cap"]))
+    loaders = _loaders(train, validation, config["batch_size"], config["num_workers"])
+    return *loaders, weights, digest

@@ -16,6 +16,17 @@ BLUE = "#85afff"
 AMBER = "#ffc37a"
 COLORS = {10: "#93a5bc", 20: "#86c7ff", 30: AMBER, 40: "#ff8390", 50: "#ef92ff"}
 
+B_CARDS = [
+    ("mean_iou", "mIoU · 3 karar"), ("false_safe_rate", "False Safe Rate ↓"),
+    ("landing_recall", "Landing Recall ↑"), ("best", "En iyi mIoU"),
+    ("best_epoch", "En iyi epoch"), ("lr", "Learning rate"),
+    ("train_loss", "Train loss"), ("val_loss", "Validation loss"),
+    ("live_speed", "Anlık · yama/sn"), ("batch", "Batch"),
+    ("train_time", "Eğitim süresi"), ("validation_time", "Doğrulama süresi"),
+]
+B_SCORES = [("mean_iou", "mIoU", TEAL), ("false_safe_rate", "FSR", AMBER),
+            ("landing_recall", "Recall", BLUE)]
+
 
 STYLE = """
 QWidget {background:#0a121e; color:#d6e3f3; font: 10pt "Segoe UI";}
@@ -144,7 +155,7 @@ def monitor(worker):
 
 
 class Charts(W.QWidget):
-    def __init__(self):
+    def __init__(self, scores=None):
         super().__init__()
         grid = W.QGridLayout(self)
         grid.setContentsMargins(0, 0, 0, 0)
@@ -153,7 +164,7 @@ class Charts(W.QWidget):
         self.records = []
         for i, (title, series) in enumerate([
             ("Loss", [("train_loss", "Train", TEAL), ("val_loss", "Validation", AMBER)]),
-            ("Scores · %", [("mean_iou", "mIoU", TEAL), ("pixel_accuracy", "Accuracy", BLUE)]),
+            ("Scores · %", scores or [("mean_iou", "mIoU", TEAL), ("pixel_accuracy", "Accuracy", BLUE)]),
             ("Learning rate", [("learning_rate", "", BLUE)]),
             ("Epoch time · s", [("duration", "", AMBER)])
         ]):
@@ -188,7 +199,7 @@ class Charts(W.QWidget):
             if key == "duration":
                 y = [r["train_time"] + r["validation_time"] for r in self.records]
             else:
-                scale = 100 if key in ("mean_iou", "pixel_accuracy") else 1
+                scale = 100 if key in ("mean_iou", "pixel_accuracy", "false_safe_rate", "landing_recall") else 1
                 y = [r.get(key, math.nan) * scale for r in self.records]
             curve.setData(x, y)
             if key == "learning_rate" and any(math.isfinite(v) for v in y):
@@ -306,10 +317,13 @@ def card():
 
 
 class Dashboard(W.QMainWindow):
-    def __init__(self, train):
+    def __init__(self, train, b_info=None, *, auto_start=True, cards=None, scores=None):
         super().__init__()
+        self.b_info = b_info
+        if b_info is not None:
+            cards, scores = B_CARDS, B_SCORES
         self.worker = TrainingWorker(train)
-        self.active = True
+        self.active = False
         self.closing = False
         self.state = {}
         self.started = time.monotonic()
@@ -335,7 +349,8 @@ class Dashboard(W.QMainWindow):
         self.run = label("")
         self.stop = W.QPushButton("Stop training")
         self.stop.setObjectName("stop")
-        self.stop.clicked.connect(self.request_stop)
+        if b_info is None:
+            self.stop.clicked.connect(self.request_stop)
         header.addWidget(self.title)
         header.addSpacing(10)
         header.addWidget(self.phase)
@@ -366,12 +381,12 @@ class Dashboard(W.QMainWindow):
         self.values = {}
         metrics = W.QGridLayout()
         root.addLayout(metrics)
-        for i, (key, title) in enumerate([
+        for i, (key, title) in enumerate(cards or [
             ("train_loss", "Train loss"), ("val_loss", "Validation loss"),
             ("pixel_accuracy", "Pixel accuracy"), ("mean_iou", "Mean IoU"),
             ("best", "Best mIoU"), ("best_epoch", "Best epoch"),
-            ("lr", "Learning rate"), ("live_speed", "Live · img/s"),
-            ("speed", "Epoch avg · img/s"), ("batch", "Batch"),
+            ("lr", "Learning rate"), ("live_speed", "Live · samples/s"),
+            ("speed", "Epoch avg · samples/s"), ("batch", "Batch"),
             ("train_time", "Train time"), ("validation_time", "Validation time")
         ]):
             frame, column = card()
@@ -387,7 +402,7 @@ class Dashboard(W.QMainWindow):
         left = W.QSplitter(C.Qt.Orientation.Vertical)
         left.setChildrenCollapsible(False)
         left.setHandleWidth(10)
-        self.charts = Charts()
+        self.charts = Charts(scores)
         self.logs = LogPanel()
         left.addWidget(self.charts)
         left.addWidget(self.logs)
@@ -395,6 +410,7 @@ class Dashboard(W.QMainWindow):
         split.addWidget(left)
         right = W.QWidget()
         side = W.QVBoxLayout(right)
+        self.side = side
         side.setContentsMargins(0, 0, 0, 0)
         gpu, column = card()
         self.device = W.QLabel("Compute device")
@@ -413,6 +429,110 @@ class Dashboard(W.QMainWindow):
 
         self.timer = C.QTimer(self)
         self.timer.timeout.connect(self.tick)
+        if b_info is not None:
+            self._prepare_b(b_info)
+        if auto_start and (b_info is None or b_info.get("resume_run")):
+            self.start_training()
+
+    def _prepare_b(self, info):
+        """Render the current project settings without starting either worker."""
+        height, width = info["patch_size"]
+        self.setWindowTitle("SemanticImageProcess  /  B · Çatı · Metrikler")
+        self.title.setText(f"B   /   U-Net 32   ·   Batch {info['batch_size']}   ·   BF16")
+        self.phase.setText("●  Hazır")
+        self.phase.setStyleSheet(f"color:{TEAL};font-weight:600")
+        self.run.setText(f"{len(info['names'])} sınıf   ·   D09 çatı → inilebilir")
+        if info.get("mix"):
+            self.setWindowTitle("SemanticImageProcess  /  B · SegFly · Metrikler")
+            self.run.setText("B · 10 sınıf   /   %60 mevcut · %30 SegFly · %10 düzeltilmiş")
+        self.timing.setText("Başlat bekleniyor")
+        if info.get("init_epoch") is not None:
+            self.timing.setText(f"B{info['init_epoch']} ağırlıkları · Başlat bekleniyor")
+        self.state.update(total=info["epochs"], lr=info["learning_rate"], batch=0,
+                          train_batches=info["train_batches"], val_batches=info["val_batches"],
+                          batches=info["train_batches"])
+        self.values["lr"].setText(f"{info['learning_rate']:.4g}")
+        self.values["batch"].setText(f"0 / {info['train_batches']}")
+        self.bars[0][0].setText(
+            f"Epoch  0 / {info['epochs']}    ·    {info['train_frames']} eğitim ve "
+            f"{info['val_frames']} doğrulama görüntüsü")
+        self.bars[1][0].setText(
+            f"Eğitim  {info['train_samples']} yama / {info['train_batches']} batch    ·    "
+            f"Doğrulama  {info['val_samples']} yama / {info['val_batches']} batch")
+        for _, bar in self.bars:
+            bar.setValue(0)
+        self.stop.setText("Başlat")
+        self.stop.setMinimumWidth(125)
+        self.stop.setStyleSheet("QPushButton {background:#4ddbc1;color:#07242b;font-weight:bold;"
+                                "border:0;padding:9px 18px;} QPushButton:hover {background:#85efd9;}")
+        self.stop.setAutoDefault(False)
+        self.stop.setFocusPolicy(C.Qt.FocusPolicy.ClickFocus)
+        self.stop.clicked.connect(self.start_training)
+        self.device.setText(f"CUDA  ·  BF16    /    {height} × {width} yama")
+        self.sensor.setText("GPU ölçümleri eğitimle başlayacak.")
+        self.memory.setText("Sınıf ağırlıkları eğitim verisinden hesaplandı.")
+        self.class_header.setText("SINIFLAR   /   DOĞRULAMA IoU")
+        self.classes.setColumnWidth(1, 175)
+        self.classes.setColumnWidth(2, 55)
+        self.classes.setMinimumWidth(375)
+        self.classes.setup(info["names"], info["weights"])
+        for i, name in enumerate(info["names"]):
+            self.classes.item(i, 1).setToolTip(name)
+
+        self.side.addWidget(label("KARIŞIKLIK MATRİSİ   /   Gerçek ↓    Tahmin →"))
+        self.cm = W.QTableWidget(3, 3)
+        names = ["İnilebilir", "İnilemez", "Koşullu"]
+        self.cm.setHorizontalHeaderLabels(names)
+        self.cm.setVerticalHeaderLabels(names)
+        self.cm.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.Stretch)
+        self.cm.verticalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.Stretch)
+        self.cm.setFixedHeight(128)
+        self.cm.setSelectionMode(W.QAbstractItemView.SelectionMode.NoSelection)
+        self.cm.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
+        for r in range(3):
+            for c in range(3):
+                item = W.QTableWidgetItem("—")
+                item.setTextAlignment(C.Qt.AlignmentFlag.AlignCenter)
+                item.setForeground(G.QColor(TEAL if c == r else AMBER if (r, c) == (1, 0) else BLUE))
+                self.cm.setItem(r, c, item)
+        self.side.addWidget(self.cm)
+        messages = [
+            "B hazır. Eğitimi başlatmak için sağ üstteki Başlat düğmesine basın.",
+            f"Özgün boyutta {height} × {width} yamalar   ·   D09 → 0   ·   M02 ve U01 → 4   ·   255 eğitim dışı",
+            "Her epoch sonunda kayıt alınır. Durdur düğmesi mevcut epoch sonunda eğitimi sonlandırır.",
+        ]
+        if info.get("mix"):
+            messages[1] = (f"Özgün boyutta {height} × {width} yamalar   ·   D09 → 0   ·   "
+                           "D08 ve S07 → 9   ·   M12 → 5   ·   255 eğitim dışı")
+        if info.get("resume_run"):
+            messages[0] = f"{info['resume_run']} · Eğitim son kaydedilen epoch'tan devam edecek."
+        elif info.get("init_epoch") is not None:
+            messages.insert(1, f"Başlangıç ağırlıkları B{info['init_epoch']} modelinden alınacak. "
+                               "Yeni eğitim 1. epoch ile başlar. Adam ve zamanlayıcı sıfırlanır.")
+        self.logs.lines.extend((logging.INFO, message) for message in messages)
+        self.logs.refresh()
+
+    def _update_confusion(self, matrix):
+        for i, row in enumerate(matrix):
+            total = sum(row)
+            for j, n in enumerate(row):
+                cell = self.cm.item(i, j)
+                cell.setText(f"{n/total:.2%}" if total else "—")
+                cell.setToolTip(f"{n:,} / {total:,} piksel")
+
+    def start_training(self):
+        if self.worker.ident is not None or self.active:
+            return
+        if self.b_info is not None:
+            self.stop.clicked.disconnect(self.start_training)
+            self.stop.setStyleSheet("")
+            self.stop.setText("Durdur")
+            self.stop.clicked.connect(self.request_stop)
+            self.phase.setText("●  Hazırlanıyor")
+            self.timing.setText("Kayıt yükleniyor…" if self.b_info.get("resume_run") else "Eğitim hazırlanıyor…")
+            self.run.clear()
+        self.active = True
+        self.started = time.monotonic()
         self.timer.start(125)
         self.worker.start()
         threading.Thread(target=monitor, args=(self.worker,), daemon=True).start()
@@ -420,7 +540,7 @@ class Dashboard(W.QMainWindow):
     def request_stop(self):
         self.worker.stop.set()
         self.stop.setEnabled(False)
-        self.stop.setText("Stopping at boundary…")
+        self.stop.setText("Epoch sonunda duracak…" if self.b_info is not None else "Stopping at boundary…")
 
     def closeEvent(self, event):
         if self.active:
@@ -447,12 +567,16 @@ class Dashboard(W.QMainWindow):
             self.state.update(records[-1])
             if "epoch" not in changes:
                 self.state["epoch"] = records[-1]["epoch"]
-            self.class_header.setText(f"CLASS PERFORMANCE    /    EPOCH {records[-1]['epoch']}")
+            heading = "SINIFLAR · DOĞRULAMA IoU" if self.b_info is not None else "CLASS PERFORMANCE"
+            self.class_header.setText(f"{heading}    /    EPOCH {records[-1]['epoch']}")
         s = self.state
         s.update(changes)
         if "model" in changes:
             self.title.setText(s["model"])
+        if "run" in changes:
             self.run.setText(s["run"])
+        if self.b_info is not None and ("confusion" in changes or records) and s.get("confusion") is not None:
+            self._update_confusion(s["confusion"])
         if "phase" in changes:
             phase = s["phase"]
             color = {"Failed": "#ff8390", "Stopped": AMBER, "Training": TEAL,
@@ -477,7 +601,7 @@ class Dashboard(W.QMainWindow):
             v = s.get(key)
             if v is None or not math.isfinite(v):
                 text = "—"
-            elif key in ("mean_iou", "best", "pixel_accuracy"):
+            elif key in ("mean_iou", "best", "pixel_accuracy", "false_safe_rate", "landing_recall"):
                 text = f"{v:.2%}"
             elif key.endswith("_time"):
                 text = f"{v:.2f} s"
@@ -515,6 +639,9 @@ class Dashboard(W.QMainWindow):
         self.bars[1][0].setText(f"Epoch    {fraction:.1%}      /      Batch  {batch} of {count}")
         self.bars[0][1].setValue(round(1000 * progress))
         self.bars[1][1].setValue(round(1000 * fraction))
+        if self.b_info is not None and s.get("phase", "").startswith(("B44 · ", "Yeni B · ")):
+            self.bars[1][0].setText(f"{s['phase']}     {batch} / {count}")
+            self.bars[1][1].setValue(round(1000 * batch / max(1, count)))
         if finished:
             self.active = False
             self.timer.stop()
@@ -527,9 +654,12 @@ class Dashboard(W.QMainWindow):
                 self.close()
 
 
-def launch(train):
+def launch(train, b_info=None):
     app = W.QApplication([])
-    window = Dashboard(train)
+    window = Dashboard(train, b_info=b_info)
     window.show()
+    if b_info is not None:
+        window.raise_()
+        window.activateWindow()
     app.exec()
     return int(window.state.get("phase") == "Failed")

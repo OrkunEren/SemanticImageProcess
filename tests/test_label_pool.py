@@ -58,6 +58,22 @@ class PoolTests(unittest.TestCase):
             writer.writerows(self.rows)
         return r
 
+    def test_existing_snapshot_survives_settings_move(self):
+        self.add('DroneImageDataset', [3, 15])
+        self.add('UAVid', [1, 7], 'validation')
+        self.add('MESSI', [2], 'test')
+        out = prepare_global(self.root)
+        before = (out / 'summary.json').read_bytes()
+        settings = self.root / 'configs'
+        settings.mkdir()
+        for name in ('class_dict.csv', 'label_pool.yml'):
+            (self.root / name).rename(settings / name)
+
+        self.assertEqual(prepare_global(self.root), out)
+        self.assertEqual((out / 'summary.json').read_bytes(), before)
+        labels, _, _ = load_global(self.root)
+        labels.check_snapshot(out)
+
     def test_three_formats_and_no_split_leak(self):
         self.add('DroneImageDataset', [9, 10, 11, 12, 15, 17, 3])
         self.add('MESSI', [0, 2, 5, 13, 11, 12, 1])
@@ -117,13 +133,42 @@ class PoolTests(unittest.TestCase):
         prepare_global(self.root)
         labels, samples, _ = load_global(self.root)
         cfg = load_config(CONFIG_PATH)
-        cfg['training'].update(dataset_mode='global', num_workers=0, batch_size=1,
+        cfg['training'].update(dataset_mode='global', taxonomy='standard', num_workers=0, batch_size=1,
                                input_mode='patch', patch_size=[1,4], augmentation=False)
         train, val, weights, _ = _prepare_data(self.root, cfg, labels, samples)
         self.assertEqual(train.dataset[0][1].tolist(), [[255,0,255,9]])
         self.assertEqual(val.dataset[0][1].tolist(), [[0,22,9,255]])
         self.assertEqual(train.dataset.counts[0], 1)
         self.assertEqual(len(weights), 23)
+
+    def test_class_aware_config(self):
+        from src.config import sampling_ids
+        config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf8"))
+        path = self.root / "config.yml"
+        settings = config["training"]
+        # These standard/legacy settings cannot inherit the current B-only sampler.
+        settings.update(taxonomy="standard", init_checkpoint=None, patch_sampling=True,
+                        class_aware_fraction=0.1, sampling_classes=["paved-area"])
+        ids = {"paved-area": 0, "soft-terrain": 19}
+        self.assertEqual(sampling_ids(settings, ids), (0,))
+        for name in ("typo", "soft-terrain"):
+            with self.assertRaisesRegex(ValueError, "sampling_classes"):
+                sampling_ids(dict(settings, sampling_classes=[name]), ids, (19,))
+        for field, values in (("class_aware_fraction", [True, -0.1, 1.1, "0.1", float("nan")]),
+                              ("sampling_classes", [[], "dog", ["dog", "dog"], [1], [""]])):
+            for invalid in values:
+                with self.subTest(field=field, invalid=invalid):
+                    path.write_text(yaml.safe_dump(dict(config, training=dict(settings, **{field: invalid}))),
+                                    encoding="utf8")
+                    with self.assertRaisesRegex(ValueError, field):
+                        load_config(path)
+        old = dict(settings)
+        old.pop("class_aware_fraction")
+        old.pop("sampling_classes")
+        path.write_text(yaml.safe_dump(dict(config, training=old)), encoding="utf8")
+        previous = load_config(path)["training"]
+        self.assertEqual(sampling_ids(previous, ids), ())
+        validate_resume_config(previous, dict(previous, class_aware_fraction=0.1, sampling_classes=["dog"]))
 
     def test_unknown_global_target_aborts(self):
         self.add('UAVid', [2])
@@ -144,6 +189,7 @@ class PoolTests(unittest.TestCase):
 
     def test_legacy_config_cannot_resume_into_global_mode(self):
         config = yaml.safe_load(CONFIG_PATH.read_text(encoding='utf8'))
+        config['training'].pop('taxonomy', None)
         config['training'].pop('dataset_mode', None)
         config['training'].pop('patch_sampling', None)
         f = self.root / 'config.yml'
@@ -161,7 +207,8 @@ class PoolTests(unittest.TestCase):
     def test_sampling_configuration_and_old_snapshots(self):
         cfg = yaml.safe_load(CONFIG_PATH.read_text(encoding='utf8'))
         train = cfg['training']
-        train.update(dataset_mode='global', input_mode='patch', patch_sampling=True)
+        train.update(taxonomy='standard', init_checkpoint=None,
+                     dataset_mode='global', input_mode='patch', patch_sampling=True)
         cfg['huggingface']['enabled'] = False
         f = self.root / 'config.yml'
 

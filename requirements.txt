@@ -2,7 +2,6 @@
 torch>=2.4
 numpy>=1.24
 opencv-python>=4.8
-torchmetrics>=1.4
 matplotlib>=3.7
 PyYAML>=6.0.2,<7
 

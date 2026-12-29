@@ -1,4 +1,6 @@
 """Segmentation architectures and checkpoint I/O."""
+import json
+import math
 from pathlib import Path
 
 import torch
@@ -80,6 +82,7 @@ class UNet(nn.Module):
 
 
 def build_model(name: str, num_classes: int, base_channels: int = 32) -> nn.Module:
+
     if name == "UNet":
         return UNet(num_classes=num_classes, base_channels=base_channels)
     if name == "SimpleCNN":
@@ -126,9 +129,16 @@ def load_checkpoint(
     device: torch.device,
     optimizer: Optimizer | None = None,
     scaler: GradScaler | None = None,
+    *, d16: bool = False,
 ) -> dict:
     """Restore a model and, when resuming, training state from the same run."""
     checkpoint = torch.load(path, map_location=device, weights_only=True)
+    if d16:
+        from .d16 import verify_taxonomy
+
+        verify_taxonomy(checkpoint.get("taxonomy"))
+        if any(not torch.isfinite(x).all() for x in checkpoint["model_state_dict"].values()):
+            raise ValueError("D16 checkpoint contains non-finite weights")
     saved_model = checkpoint.get("model_name")
     if saved_model and saved_model != type(model).__name__:
         raise ValueError(f"Checkpoint contains {saved_model}, requested {type(model).__name__}")
@@ -149,16 +159,106 @@ def load_checkpoint(
     return checkpoint
 
 
-def initialize_from_checkpoint(path: Path, model: nn.Module, labels) -> None:
+def initialize_from_checkpoint(path: Path, model: nn.Module, labels, *, d16=False) -> None:
     """Seed a new run using model weights only, with the same semantic output order."""
     if not path.is_file():
         raise FileNotFoundError(path)
+    if d16:
+        load_checkpoint(path, model, torch.device("cpu"), d16=True)
+        return
+
     # A normal run stores checkpoints inside <run>/checkpoints/. Also allow
     # a standalone weights file with a companion class dictionary beside it.
+
     directory = path.parent
     if directory.name == "checkpoints":
         directory = directory.parent
+
     labels.check_snapshot(directory)
     load_checkpoint(path, model, torch.device("cpu"))
+
     if any(not torch.isfinite(t).all().item() for t in model.state_dict().values()):
         raise ValueError("init_checkpoint contains non-finite model parameters")
+
+
+def _d16_records(state):
+    """Convert the experimental percentage logs to the ratios used by the dashboard."""
+    if "records" in state:
+        return state["records"]
+
+    lr = state["optimizer_state_dict"]["param_groups"][0]["lr"]
+
+    return [
+        dict(epoch=row["epoch"], learning_rate=lr, train_loss=row["train_loss"],
+             val_loss=row["val_loss"], pixel_accuracy=row["accuracy"] / 100,
+             mean_iou=row["miou"] / 100, train_time=row["train_s"],
+             validation_time=row["val_s"])
+        for row in state["history"]
+    ]
+
+
+def _d16_ious(path, state, last):
+    if "val_metrics" in state:
+        return state["val_metrics"]["class_iou"]
+
+    # Original experiments stored per-class scores next to the checkpoints folder.
+
+    report = path.parent.parent / f"epoch-{last['epoch']:02d}.json"
+    if path.parent.name != "checkpoints" or not report.is_file():
+        return None
+
+    row = json.loads(report.read_text(encoding="utf-8"))
+
+    if (row.get("epoch") != last["epoch"] or row.get("miou", -1) / 100 != last["mean_iou"]
+            or len(row.get("iou", [])) != 15):
+        return None
+
+    return [math.nan if x is None else x / 100 for x in [*row["iou"], row.get("rough_iou")]]
+
+
+def _d16_best(path, state, records):
+    """Carry an earlier best only if the adjacent file belongs to the same history."""
+
+    best = path.with_name("best.pt")
+    epoch = state.get("best_epoch", state["epoch"])
+
+    if 0 < epoch < state["epoch"] and best.is_file() and best != path:
+        other = torch.load(best, map_location="cpu", weights_only=True)
+        if (other.get("epoch") == epoch and other.get("stage") == "complete"
+                and other.get("taxonomy") == state["taxonomy"]
+                and other.get("loss_config") == state["loss_config"]
+                and _d16_records(other) == records[:epoch]):
+            return best, epoch
+
+    return path, state["epoch"]
+
+
+def import_d16_checkpoint(path, model, optimizer, scaler, config, criterion):
+    """Restore a completed D16 epoch into a new run without modifying its source."""
+    from .d16 import LOSS_CONFIG
+
+    state = load_checkpoint(path, model, torch.device("cpu"), optimizer, scaler, d16=True)
+    if state.get("stage") != "complete" or not optimizer.state:
+        raise ValueError("Use a complete D16 checkpoint with Adam state")
+    if state.get("loss_config") != LOSS_CONFIG or state["taxonomy"] != criterion.taxonomy:
+        raise ValueError("D16 loss or training weights changed. Use init_checkpoint for transfer.")
+    for key in ("seed", "patch_size"):
+        if state.get(key) != config[key]:
+            raise ValueError(f"D16 checkpoint requires {key}={state.get(key)}")
+    for slot in optimizer.state.values():
+        if any(not torch.isfinite(x).all() for x in slot.values() if torch.is_tensor(x)):
+            raise ValueError("D16 checkpoint contains non-finite Adam state")
+
+    epoch = state["epoch"]
+
+    if config["epochs"] <= epoch:
+        raise ValueError(f"Set epochs above {epoch} to continue this checkpoint")
+
+    if optimizer.param_groups[0]["lr"] != config["learning_rate"]:
+        raise ValueError("Set learning_rate to the saved Adam rate or use init_checkpoint")
+    records = _d16_records(state)
+    if [r["epoch"] for r in records] != list(range(1, epoch + 1)):
+        raise ValueError("Incomplete D16 epoch history")
+    best_path, best_epoch = _d16_best(path, state, records)
+
+    return records, _d16_ious(path, state, records[-1]), best_path, best_epoch

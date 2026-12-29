@@ -1,3 +1,5 @@
+import json
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -6,9 +8,12 @@ import torch
 import yaml
 
 from src.config import CONFIG_PATH, load_config, validate_resume_config
+from src.d16 import D16Loss, LOSS_CONFIG
 from src.data_io import IGNORE_INDEX, LabelManager
 from src.evaluation import SegmentationMetrics, validate_epoch
-from src.model import build_model, initialize_from_checkpoint, load_checkpoint, save_checkpoint
+from src.model import (
+    build_model, import_d16_checkpoint, initialize_from_checkpoint, load_checkpoint, save_checkpoint,
+)
 
 
 class ModelTests(unittest.TestCase):
@@ -25,8 +30,10 @@ class ModelTests(unittest.TestCase):
     def test_training_settings_and_legacy_width(self):
         config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf8"))
         settings = config["training"]
-        settings.update(model="UNet", batch_size=2, use_amp=False, resume_run=None)
+        settings.update(taxonomy="standard", init_checkpoint=None, model="UNet",
+                        batch_size=2, use_amp=False, resume_run=None)
         settings.pop("base_channels", None)
+        settings.pop("amp_dtype", None)
         with TemporaryDirectory() as folder:
             path = Path(folder) / "config.yml"
 
@@ -36,9 +43,12 @@ class ModelTests(unittest.TestCase):
 
             previous = read()
             self.assertEqual(previous["base_channels"], 32)
-            settings.update(base_channels=32, batch_size=4, use_amp=True, resume_run="prior")
+            self.assertEqual(previous["amp_dtype"], "fp16")
+            settings.update(base_channels=32, batch_size=4, use_amp=True, resume_run="prior",
+                            amp_dtype="bf16")
             current = read()
             self.assertEqual((current["batch_size"], current["use_amp"]), (4, True))
+            self.assertEqual(current["amp_dtype"], "bf16")
             validate_resume_config(previous, current)
             for key, value in (("base_channels", 16), ("model", "SimpleCNN"),
                                ("seed", previous["seed"] + 1)):
@@ -46,11 +56,44 @@ class ModelTests(unittest.TestCase):
                     validate_resume_config(previous, {**current, key: value})
             for key, value in (("base_channels", 0), ("base_channels", -8),
                                ("base_channels", 12), ("base_channels", True),
-                               ("base_channels", 16.0), ("batch_size", 0), ("use_amp", "false")):
+                               ("base_channels", 16.0), ("batch_size", 0), ("use_amp", "false"),
+                               ("amp_dtype", "bad"), ("amp_dtype", False)):
                 with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
                     settings.update(current)
                     settings[key] = value
                     read()
+
+    def test_d16_experiment_recovers_best_and_class_scores(self):
+        # Simulate an older run that stored percentages and separate per-epoch JSON.
+        model = build_model("UNet", 16, 8)
+        optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+        model.head.bias.sum().backward()
+        optimizer.step()
+        loss = D16Loss([1] * 256)
+        cfg = dict(epochs=3, learning_rate=0.001, seed=42, patch_size=[16, 16])
+        history = []
+        with TemporaryDirectory() as folder:
+            cp = Path(folder) / "checkpoints"
+            cp.mkdir()
+            for epoch, score, name in [(1, 40, "best"), (2, 25, "last")]:
+                history.append(dict(epoch=epoch, miou=score, accuracy=70, val_loss=0.5,
+                                    train_loss=0.4, train_s=3, val_s=2))
+                torch.save(dict(model_state_dict=model.state_dict(), base_channels=8,
+                                optimizer_state_dict=optimizer.state_dict(), stage="complete",
+                                epoch=epoch, best_epoch=1, seed=42, patch_size=[16, 16],
+                                history=history, loss_config=LOSS_CONFIG, taxonomy=loss.taxonomy),
+                           cp / f"{name}.pt")
+            scores = dict(epoch=2, miou=25, iou=[25] * 14 + [None], rough_iou=50)
+            (cp.parent / "epoch-02.json").write_text(json.dumps(scores))
+            args = (cp / "last.pt", model, optimizer, None, cfg, loss)
+            records, ious, best, epoch = import_d16_checkpoint(*args)
+            self.assertEqual((best, epoch), (cp / "best.pt", 1))
+            self.assertEqual([r["mean_iou"] for r in records], [0.4, 0.25])
+            self.assertTrue(math.isnan(ious[14]))
+            self.assertEqual((ious[0], ious[15]), (0.25, 0.50))
+            cfg["learning_rate"] = 0.0004
+            with self.assertRaisesRegex(ValueError, "learning_rate"):
+                import_d16_checkpoint(*args)
 
     def test_checkpoint_stores_width_and_rejects_incompatible_model(self):
         model = build_model("UNet", 24, base_channels=16)
@@ -91,6 +134,7 @@ class ModelTests(unittest.TestCase):
         config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf8"))
         with TemporaryDirectory() as directory:
             path = Path(directory) / "config.yml"
+            config["training"].pop("taxonomy", None)
             config["training"].pop("model", None)
             path.write_text(yaml.safe_dump(config))
             self.assertEqual(load_config(path)["training"]["model"], "SimpleCNN")

@@ -171,6 +171,57 @@ class GlobalDatasetTests(unittest.TestCase):
         resumed.sampler.set_epoch(43)
         self.assertEqual(list(resumed.sampler), expected)
 
+    def test_class_aware_sampling_budget_coverage_and_resume(self):
+        self.config.update(seed=42, batch_size=4, patch_sampling=True)
+        for i in range(12):
+            ids = np.zeros((8, 24), np.uint8)
+            ids[:4, :6], ids[:4, 6:12] = 1, 2
+            self.samples["train"].append(self.pair(str(i), ids))
+        baseline, reference, weights = self.loaders()
+        self.config["class_aware_fraction"] = 0.2
+
+        def loaders():
+            return build_global_dataloaders(self.samples, self.config, 3, focus=(1, 2))
+
+        train, validation, sampled_weights = loaders()
+        torch.testing.assert_close(sampled_weights, weights)
+        for actual, expected in zip(validation, reference, strict=True):
+            torch.testing.assert_close(actual, expected)
+        present = train.dataset.tile_counts[:, 1:] > 0
+        seen = set()
+        for seed in range(42, 46):
+            baseline.sampler.set_epoch(seed)
+            original = {i for i, _, _ in baseline.sampler}
+            train.sampler.set_epoch(seed)
+            order = list(train.sampler)
+            chosen = {i for i, _, _ in order}
+            self.assertEqual((len(order), len(chosen), len(train)), (48, 48, 12))
+            self.assertLessEqual(len(chosen - original), int(0.2 * len(order)))
+            self.assertFalse(present[list(original - chosen)].any())
+            self.assertTrue(present[list(chosen - original)].any(axis=1).all())
+            seen.update(chosen)
+            if seed == 42:
+                first = chosen
+            if seed == 43:
+                self.assertTrue(present[list(first & chosen)].any(axis=0).all())
+        self.assertEqual(seen, set(range(96)))
+        resumed, _, _ = loaders()
+        resumed.sampler.set_epoch(45)
+        self.assertEqual(list(resumed.sampler), order)
+
+    def test_class_aware_sampling_without_candidates_or_replacements(self):
+        self.config.update(seed=42, patch_sampling=True, class_aware_fraction=0.2)
+        for label, width in [(0, 72), (1, 72), (1, 6)]:
+            with self.subTest(label=label, width=width):
+                ids = np.full((4, width), label, np.uint8)
+                self.samples["train"] = [self.pair("a", ids)]
+                train, _, _ = build_global_dataloaders(self.samples, self.config, 3, focus=(1, 2))
+                cycle = []
+                for seed in (42, 43):
+                    train.sampler.set_epoch(seed)
+                    cycle.extend(i for i, _, _ in train.sampler)
+                self.assertCountEqual(cycle, range(12) if width == 72 else [0, 0])
+
     def test_sampling_odd_groups_exclude_void_tiles(self):
         self.config.update(patch_sampling=True, seed=42)
         ids = np.zeros((4, 24), np.uint8)

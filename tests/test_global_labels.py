@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from src.data_io import GLOBAL_CSV, IGNORE_INDEX, LabelManager, MaskEncoder, global_labels
+from src.data_io import GLOBAL_CSV, IGNORE_INDEX, LabelManager, MaskEncoder, collect_pairs, global_labels
 
 
 class GlobalLabelsTests(unittest.TestCase):
@@ -14,6 +14,22 @@ class GlobalLabelsTests(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         self.csv = self.root / GLOBAL_CSV
+
+    def test_pairing_requires_matching_unique_stems(self):
+        images, masks = self.root / "images", self.root / "masks"
+        images.mkdir()
+        masks.mkdir()
+        image = images / "a.JPG"
+        mask = masks / "a.png"
+        image.touch()
+        mask.touch()
+        self.assertEqual(collect_pairs(images, masks), {image: mask})
+        (images / "b.jpeg").touch()
+        with self.assertRaisesRegex(ValueError, "Missing masks"):
+            collect_pairs(images, masks)
+        (images / "a.jpeg").touch()
+        with self.assertRaisesRegex(ValueError, "Duplicate file"):
+            collect_pairs(images, masks)
 
     def test_current_ids_and_old_checkpoints(self):
         project = Path(__file__).resolve().parents[1]

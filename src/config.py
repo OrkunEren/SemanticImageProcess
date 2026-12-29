@@ -7,8 +7,10 @@ from pathlib import Path
 
 import yaml
 
+from . import config_dir
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.yml"
+
+CONFIG_PATH = config_dir() / "config.yml"
 LOGGING_PATH = CONFIG_PATH.with_name("logging.yml")
 
 
@@ -96,6 +98,23 @@ def _validate_huggingface(settings: dict) -> None:
             raise ValueError(f"{key}.class_map contains duplicate keys")
 
 
+def _validate_start(train: dict) -> None:
+    """An existing run, an imported D16 checkpoint and weight transfer are distinct."""
+    run = train.setdefault("resume_run", None)
+    if run is not None and (not isinstance(run, str) or not run or
+                            Path(run).name != run or run == ".."):
+        raise ValueError("resume_run must be a run folder name or null")
+    for key in ("init_checkpoint", "resume_checkpoint"):
+        value = train.setdefault(key, None)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"{key} must be a checkpoint path or null")
+
+    if sum(train[k] is not None for k in ("resume_run", "init_checkpoint", "resume_checkpoint")) > 1:
+        raise ValueError("Choose only one of resume_run, init_checkpoint or resume_checkpoint")
+    if train["resume_checkpoint"] and train["taxonomy"] != "d16":
+        raise ValueError("resume_checkpoint requires D16")
+
+
 def load_config(path: Path = CONFIG_PATH) -> dict:
     with path.open(encoding="utf-8-sig") as file:
         config = yaml.load(file, Loader=_ConfigLoader)
@@ -143,6 +162,8 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         raise ValueError("learning_rate must be positive and finite")
     if type(train.get("use_amp")) is not bool:
         raise ValueError("use_amp must be true or false")
+    if train.setdefault("amp_dtype", "fp16") not in ("fp16", "bf16"):
+        raise ValueError("training.amp_dtype must be fp16 or bf16")
     # Preserve PyTorch defaults for runs saved before these options existed.
     minimum_lr = train.setdefault("min_lr", 0.0)
     if type(minimum_lr) not in (int, float) or not isfinite(minimum_lr) or not 0 <= minimum_lr <= rate:
@@ -155,16 +176,6 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         raise ValueError("lr_factor must be between 0 and 1")
     if type(train.get("augmentation")) is not bool:
         raise ValueError("augmentation must be true or false")
-    run = train.get("resume_run")
-    init = train.setdefault("init_checkpoint", None)
-    if init is not None:
-        if not isinstance(init, str) or not init.strip():
-            raise ValueError("init_checkpoint must be a checkpoint path or null")
-        if run is not None:
-            raise ValueError("Use either init_checkpoint or resume_run, not both")
-    if run is not None and (not isinstance(run, str) or not run or
-                            Path(run).name != run or run == ".."):
-        raise ValueError("resume_run must be a run folder name or null")
     # Old run configurations used unweighted cross entropy.
     cap = train.setdefault("class_weight_cap", 1.0)
     if type(cap) not in (int, float) or not isfinite(cap) or cap < 1:
@@ -184,18 +195,54 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         raise ValueError("training.patch_sampling must be true or false")
     if sampling and (mode != "global" or train["input_mode"] != "patch"):
         raise ValueError("patch_sampling requires dataset_mode: global and input_mode: patch")
+    fraction = train.setdefault("class_aware_fraction", 0.0)
+    if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+        raise ValueError("training.class_aware_fraction must be a number in [0, 1]")
+    targets = train.setdefault("sampling_classes", [])
+    if (not isinstance(targets, list)
+            or any(not isinstance(t, str) or not t.strip() for t in targets)
+            or len(set(targets)) != len(targets) or (sampling and fraction and not targets)):
+        raise ValueError("training.sampling_classes must list unique class names when enabled")
     patch = train.setdefault("patch_size", [500, 750])
     if not isinstance(patch, list) or len(patch) != 2 or any(
         type(n) is not int or n <= 0 for n in patch
     ):
         raise ValueError("patch_size must contain two positive integers")
+    taxonomy = train.setdefault("taxonomy", "standard")
+    if taxonomy not in ("standard", "d16", "d10_b"):
+        raise ValueError("training.taxonomy must be standard, d16 or d10_b")
+    if taxonomy == "d10_b":
+        if (mode != "global" or train["input_mode"] != "patch" or train["model"] != "UNet"
+                or not sampling or patch != [500, 750] or train["batch_size"] != 4 or fraction != 0.20):
+            raise ValueError("B sampling requires global UNet, 500x750 patches, batch 4 and 20% pixel-aware sampling")
+        version = train.setdefault("b_dataset", "d10_b_roof_v2")
+        if version not in ("d10_b_roof_v2", "d10_b_segfly_v4"):
+            raise ValueError("Unknown B dataset")
+        if train.get("init_checkpoint") and version != "d10_b_segfly_v4":
+            raise ValueError("Use resume_run for a B run. B44 is reserved for evaluation.")
+    if taxonomy == "d16" and (mode != "global" or train["input_mode"] != "patch" or train["model"] != "UNet"):
+        raise ValueError("D16 requires global data, patch input and a UNet")
+    _validate_start(train)
     return config
+
+
+def sampling_ids(config, name_to_id, coarse=()):
+    """Resolve exact sampling targets in the active vocabulary, including class zero."""
+    if not config.get("patch_sampling") or not config.get("class_aware_fraction"):
+        return ()
+    ids = []
+    for name in config["sampling_classes"]:
+        if name not in name_to_id or name_to_id[name] in coarse:
+            raise ValueError(f"sampling_classes needs an exact label, got {name!r}")
+        ids.append(name_to_id[name])
+    return tuple(ids)
 
 
 def validate_resume_config(previous: dict, current: dict) -> None:
     """Check normalized training settings before preparing any data."""
-    mutable = {"resume_run", "init_checkpoint", "epochs", "early_stop_patience", "prediction_samples",
-               "batch_size", "use_amp"}
+    mutable = {"resume_run", "init_checkpoint", "resume_checkpoint", "epochs",
+               "early_stop_patience", "prediction_samples",
+               "batch_size", "use_amp", "amp_dtype", "class_aware_fraction", "sampling_classes"}
     mutable.add("image_size" if current["input_mode"] == "patch" else "patch_size")
     if current["model"] == "SimpleCNN":
         mutable.add("base_channels")

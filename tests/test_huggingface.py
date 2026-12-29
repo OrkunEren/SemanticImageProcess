@@ -13,9 +13,10 @@ import yaml
 from src.config import CONFIG_PATH, load_config
 from src.data_io import (
     GLOBAL_CSV, IGNORE_INDEX, LabelManager, MaskEncoder, external_manifest_path,
-    import_huggingface, load_training_samples, read_mask, survey_huggingface,
+    load_training_samples, read_mask,
 )
 from src.dataset import build_dataset_cache
+from src.hf_import import import_huggingface, survey_huggingface
 
 
 def pair(value, *, scene="scene_05", modality="RGB"):
@@ -33,7 +34,7 @@ class ImportTests(unittest.TestCase):
         csv_file.write_bytes(CONFIG_PATH.with_name("class_dict.csv").read_bytes())
         self.labels = LabelManager(csv_file)
         self.config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8-sig"))
-        self.config["training"].update(patch_size=[2, 2], input_mode="patch", dataset_mode="legacy",
+        self.config["training"].update(patch_size=[2, 2], input_mode="patch", dataset_mode="legacy", taxonomy="standard",
                                        patch_sampling=False, init_checkpoint=None, resume_run=None)
         self.config["huggingface"] = dict(enabled=True, sources=[{
             "dataset": "markus-42/SegFly", "max_images": 2, "scan_limit": 8,
@@ -60,7 +61,7 @@ class ImportTests(unittest.TestCase):
     def test_disabled_import_and_old_configs(self):
         del self.config["huggingface"]
         cfg = self.normalized()
-        with patch("src.data_io._stream_source") as load:
+        with patch("src.hf_import._stream_source") as load:
             with self.assertRaisesRegex(ValueError, "enabled"):
                 import_huggingface(self.root, cfg)
             load.assert_not_called()
@@ -75,13 +76,13 @@ class ImportTests(unittest.TestCase):
             raise AssertionError("Read past requested pair count")
 
         cfg = self.normalized()
-        with patch("src.data_io._stream_source", return_value=rows()) as load:
+        with patch("src.hf_import._stream_source", return_value=rows()) as load:
             path = import_huggingface(self.root, cfg)
             self.assertEqual(import_huggingface(self.root, cfg), path)
             load.assert_called_once()
         with path.open(encoding="utf-8") as f:
             self.assertEqual([r["row"] for r in csv.DictReader(f)], ["4", "6"])
-        with patch("src.data_io.check_manifest") as check, patch("src.data_io._stream_source") as stream:
+        with patch("src.data_io.check_manifest") as check, patch("src.hf_import._stream_source") as stream:
             samples = load_training_samples(self.root, cfg, self.labels)
             check.assert_called_once()
             stream.assert_not_called()
@@ -110,7 +111,7 @@ class ImportTests(unittest.TestCase):
         indexed["label"] = indexed["label"].convert("P")
         colors = [{"photo": pair(v)["image"], "mask": Image.new("RGB", (4, 4), (4, 5, 6))}
                   for v in [1, 2]]
-        with patch("src.data_io._stream_source", side_effect=[[indexed], colors]):
+        with patch("src.hf_import._stream_source", side_effect=[[indexed], colors]):
             path = import_huggingface(self.root, cfg)
         masks = sorted((path.parent / "masks").glob("*.png"))
         self.assertEqual(len(masks), 3)
@@ -124,7 +125,7 @@ class ImportTests(unittest.TestCase):
         missing = dict(pair(4), label=Image.new("L", (4, 4), 0))
         for rows, reason in [([pair(1), missing, pair(3)], "only 1/2"),
                              ([pair(1), broken], "size mismatch")]:
-            with patch("src.data_io._stream_source", return_value=rows):
+            with patch("src.hf_import._stream_source", return_value=rows):
                 with self.assertRaisesRegex(ValueError, reason):
                     import_huggingface(self.root, cfg)
             self.assertFalse(external_manifest_path(self.root, cfg).parent.exists())
@@ -138,7 +139,7 @@ class ImportTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.normalized()
         self.src["class_map"] = {17: "not-a-project-class"}
-        with patch("src.data_io._stream_source") as load:
+        with patch("src.hf_import._stream_source") as load:
             with self.assertRaisesRegex(ValueError, "unknown project class"):
                 import_huggingface(self.root, self.normalized())
             load.assert_not_called()
@@ -146,7 +147,7 @@ class ImportTests(unittest.TestCase):
     def test_source_change_requires_new_import(self):
         self.src.update(dataset="tests/ids", filters={})
         cfg = self.normalized()
-        with patch("src.data_io._stream_source", return_value=[pair(1), pair(2)]):
+        with patch("src.hf_import._stream_source", return_value=[pair(1), pair(2)]):
             imported = import_huggingface(self.root, cfg)
         self.src["max_images"] = 1
         cfg = self.normalized()
@@ -162,7 +163,7 @@ class ImportTests(unittest.TestCase):
         })
         a = dict(pair(1), label=Image.new("L", (4, 4), 3))
         b = dict(pair(2), label=Image.fromarray(np.array([[6, 17, 13, 0]]*4, dtype=np.uint8)))
-        with patch("src.data_io._stream_source", side_effect=[[a], [b]]):
+        with patch("src.hf_import._stream_source", side_effect=[[a], [b]]):
             manifest = import_huggingface(self.root, self.normalized())
         files = sorted((manifest.parent / "masks").glob("*.png"))
         self.assertEqual(read_mask(files[0])[0].tolist(), [3, 3, 3, 3])
@@ -180,7 +181,7 @@ class ImportTests(unittest.TestCase):
         rows = [sample([6] + [0]*15, "scene_02"), sample([1]*4 + [2]*4 + [0]*8, "scene_03"),
                 sample([1]*16, "scene_03"), sample([6]*16, "scene_01")]
         self.config["huggingface"]["enabled"] = False
-        with patch("src.data_io.segfly_candidates", return_value=rows):
+        with patch("src.hf_import.segfly_candidates", return_value=rows):
             report = survey_huggingface(self.root, self.normalized())["reports"][0]
         self.assertEqual(report["skipped"]["low_coverage"], 1)
         self.assertEqual(report["available_images"]["paved-area"], 2)
@@ -194,7 +195,7 @@ class ImportTests(unittest.TestCase):
         a = rng.integers(10, 240, size=(80, 80, 3), dtype=np.uint8)
         images = [a, a, np.roll(a, 4, axis=0) + 4, 255-a]
         rows = [dict(image=Image.fromarray(x), label=Image.new("L", (80, 80), 1)) for x in images]
-        with patch("src.data_io._stream_source", return_value=rows):
+        with patch("src.hf_import._stream_source", return_value=rows):
             path = import_huggingface(self.root, self.normalized())
         with path.open(encoding="utf8") as f:
             self.assertEqual([r["row"] for r in csv.DictReader(f)], ["0", "3"])
@@ -203,11 +204,11 @@ class ImportTests(unittest.TestCase):
 
     def test_scene_cap_and_class_targets_validation(self):
         self.src.update(max_per_scene=1, filters={}, target_images={"roof": 1})
-        with patch("src.data_io._stream_source", return_value=[pair(0), pair(1)]):
+        with patch("src.hf_import._stream_source", return_value=[pair(0), pair(1)]):
             with self.assertRaisesRegex(ValueError, "only 1/2"):
                 import_huggingface(self.root, self.normalized())
         self.src["target_images"] = {"person": 2}
-        with patch("src.data_io._stream_source") as fetch:
+        with patch("src.hf_import._stream_source") as fetch:
             with self.assertRaisesRegex(ValueError, "missing from class_map"):
                 import_huggingface(self.root, self.normalized())
             fetch.assert_not_called()
@@ -219,7 +220,7 @@ class SegFlyParquetTests(unittest.TestCase):
         from types import SimpleNamespace
         import pyarrow as pa
         import pyarrow.parquet as pq
-        from src.data_io import segfly_candidates
+        from src.hf_import import segfly_candidates
 
         def png(mode, value):
             f = BytesIO()
